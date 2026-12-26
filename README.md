@@ -21,7 +21,7 @@ English | [简体中文](./README.zh-CN.md)
 DeepSeek Harness (dsh-agent-loop / approvals / OS sandbox / PTC / Timeline)
    │
    ├── ctx.llm (GenericAcpLlmAdapter, provider: acp.<id>)
-   │     ├── AcpProcessPool (shared multiplex OR per-session isolation)
+   │     ├── AcpProcessPool (per-session isolated subprocesses with idle recycle)
    │     │     └── AcpProcessClient (stdio JSON-RPC 2.0, host secret scrubbing)
    │     ├── PerSessionMcpBridge (127.0.0.1 Streamable HTTP + 32-byte Bearer token)
    │     │     └── bin/mcp-bridge.mjs (zero-secret-persistence stdio↔HTTP bridge)
@@ -80,7 +80,7 @@ The plugin stores all server entries in `~/.dsh/generic-acp.json` (override base
 | `args` | `string[]` | `[]` | Command-line arguments passed to the ACP server. |
 | `env` | `Record<string, string>` | `{}` | Explicit environment variables layered onto the spawned process. |
 | `providerId` | `string` | `acp.<id>` | Custom DSH provider route identifier. |
-| `multiplex` | `"per-session" \| "shared"` | `"per-session"` | Isolate one process per DSH session, or multiplex sessions on a shared process. |
+| `multiplex` | `"per-session"` | `"per-session"` | Always isolates one subprocess per DSH session (legacy `"shared"` entries are automatically normalized to `"per-session"`). |
 | `mcpTransport` | `"auto" \| "http" \| "stdio-bridge"` | `"auto"` | Loopback HTTP MCP, or zero-secret-persistence `stdio-bridge` (`bin/mcp-bridge.mjs`). |
 | `defaultContextWindow` | `number` | *(optional)* | Advertised context window (set ~85–90% of upstream cap so DSH compacts first). |
 | `hiddenModels` | `string[]` | `[]` | Base model IDs hidden from DSH model selectors. |

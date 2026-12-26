@@ -1,6 +1,6 @@
 import z from "@deepseek-ai/schemastery";
 
-export type MultiplexMode = "shared" | "per-session";
+export type MultiplexMode = "per-session";
 export type McpTransportMode = "auto" | "http" | "stdio-bridge";
 export type NativePermissionMode = "reject" | "auto";
 export type CustomizationProfile = "none" | "agy-minimal" | "codex-isolated";
@@ -27,8 +27,8 @@ export interface AcpServerConfig {
   providerId?: string;
   /** Optional working directory override for catalog probing / shared process launch. */
   cwd?: string;
-  /** Process sharing mode: `shared` multiplexes by sessionId; `per-session` isolates per DSH session. */
-  multiplex: MultiplexMode;
+  /** Process isolation mode (always `per-session`; legacy `shared` values are normalized to `per-session`). */
+  multiplex?: MultiplexMode | "shared";
   /** MCP bridge transport: `auto` prefers HTTP if advertised, `stdio-bridge` avoids secret persistence (recommended for agy). */
   mcpTransport: McpTransportMode;
   /** Expose this ACP server as a symmetric `ctx.llm` provider (can be used as Lead OR spawn Subagent). */
@@ -90,6 +90,7 @@ export interface GenericAcpPluginConfig {
 
 export interface NormalizedAcpServerConfig extends AcpServerConfig {
   providerId: string;
+  multiplex: MultiplexMode;
   enabled: boolean;
   promptTimeoutMs: number;
   cancelGraceMs: number;
@@ -196,7 +197,7 @@ export function validateServerEntry(raw: unknown, index: number, issues: string[
 
   const multiplexRaw = raw.multiplex ?? "per-session";
   if (multiplexRaw !== "shared" && multiplexRaw !== "per-session") {
-    issues.push(`${prefix}.multiplex must be "shared" or "per-session"`);
+    issues.push(`${prefix}.multiplex must be "per-session"`);
   }
 
   const mcpTransportRaw = raw.mcpTransport ?? "auto";
@@ -364,7 +365,8 @@ export function validateServerEntry(raw: unknown, index: number, issues: string[
     env,
     providerId,
     cwd,
-    multiplex: multiplexRaw as MultiplexMode,
+    // Always isolate one subprocess per DSH session (legacy "shared" normalized to "per-session").
+    multiplex: "per-session",
     mcpTransport: mcpTransportRaw as McpTransportMode,
     exposeAsLlm: exposeAsLlm as boolean,
     exposeAsNativeSubagent: exposeAsNativeSubagent as boolean,

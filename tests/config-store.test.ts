@@ -70,7 +70,7 @@ describe("validateServerList", () => {
     expect(normalized[1]).toMatchObject({
       id: "acp.agy",
       providerId: "acp.agy",
-      multiplex: "shared",
+      multiplex: "per-session",
       mcpTransport: "stdio-bridge",
       exposeAsNativeSubagent: true,
       nativePermission: "auto",

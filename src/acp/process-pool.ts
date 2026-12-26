@@ -5,7 +5,7 @@ import { prepareCustomizationProfile } from "./profiles.js";
 
 export interface PooledClientLease {
   readonly client: AcpProcessClient;
-  readonly mode: "shared" | "per-session";
+  readonly mode: "per-session";
   release(): Promise<void>;
 }
 
@@ -19,7 +19,7 @@ export interface PoolAcquireOptions {
 interface PoolEntry {
   readonly key: string;
   readonly serverId: string;
-  readonly mode: "shared" | "per-session";
+  readonly mode: "per-session";
   readonly client: AcpProcessClient;
   readonly idleRecycleMs: number;
   activeLeases: number;
@@ -29,7 +29,7 @@ interface PoolEntry {
 interface InflightLaunch {
   readonly key: string;
   readonly serverId: string;
-  readonly mode: "shared" | "per-session";
+  readonly mode: "per-session";
   readonly promise: Promise<PoolEntry>;
   waiters: number;
   abandoned: boolean;
@@ -40,10 +40,6 @@ function createAbortError(reason?: unknown): Error {
   const err = new Error(typeof reason === "string" && reason ? reason : "ACP pool acquire aborted");
   err.name = "AbortError";
   return err;
-}
-
-function sharedKey(serverId: string): string {
-  return `shared:${serverId}`;
 }
 
 function perSessionKey(serverId: string, sessionKey: string): string {
@@ -92,8 +88,8 @@ export class AcpProcessPool {
       throw createAbortError(options.signal.reason);
     }
 
-    const mode = server.multiplex;
-    const key = mode === "shared" ? sharedKey(server.id) : perSessionKey(server.id, options.sessionKey);
+    const mode = "per-session" as const;
+    const key = perSessionKey(server.id, options.sessionKey);
 
     const existing = this.#entries.get(key);
     if (existing) {
@@ -192,10 +188,10 @@ export class AcpProcessPool {
     key: string,
     server: NormalizedAcpServerConfig,
     options: PoolAcquireOptions,
-    mode: "shared" | "per-session",
+    mode: "per-session",
   ): InflightLaunch {
     const prepared = prepareCustomizationProfile(server);
-    const launchCwd = mode === "shared" ? (server.cwd ?? options.cwd) : (options.cwd || server.cwd || process.cwd());
+    const launchCwd = options.cwd || server.cwd || process.cwd();
     const launchEnv = { ...prepared.extraEnv, ...server.env, ...(options.env ?? {}) };
     const launchArgs = [...server.args, ...prepared.extraArgs];
 
@@ -292,13 +288,6 @@ export class AcpProcessPool {
       return;
     }
     if (entry.idleRecycleMs <= 0) return;
-    if (
-      entry.mode === "shared" &&
-      !entry.client.capabilities.resumeSession &&
-      !entry.client.capabilities.loadSession
-    ) {
-      return;
-    }
 
     this.#clearIdleTimer(entry);
     entry.idleTimer = setTimeout(() => {

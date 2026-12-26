@@ -22,12 +22,12 @@
       "enabled": true
     },
     {
-      "id": "shared-agent",
-      "label": "Shared Multiplexed ACP Agent",
-      "command": "shared-agent",
+      "id": "stdio-agent",
+      "label": "Stdio-Bridge ACP Agent",
+      "command": "stdio-agent",
       "args": ["acp"],
       "env": {},
-      "multiplex": "shared",
+      "multiplex": "per-session",
       "mcpTransport": "stdio-bridge",
       "defaultContextWindow": 400000,
       "exposeAsLlm": true,

@@ -485,7 +485,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       }
       current.bridgeOwner.dispose();
       await current.lease.release().catch(() => {});
-      if (forceReset && server.multiplex === "per-session") {
+      if (forceReset) {
         await this.#pool.releaseSession(server.id, sessionKey).catch(() => {});
       }
       this.#sessions.delete(mapKey);
@@ -500,7 +500,9 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       sanitizeSchemas: server.sanitizeToolSchemas,
     });
 
-    const secretEnv = server.multiplex === "per-session" ? bridgeOwner.buildEnvSecretVars() : undefined;
+    // Every session runs in its own isolated subprocess, so bridge secrets always ride strictly
+    // in OS process env and NEVER enter `session/new` `mcpServers[].env`.
+    const secretEnv = bridgeOwner.buildEnvSecretVars();
     let lease: PooledClientLease;
     try {
       lease = await this.#pool.acquire(server, {
@@ -768,30 +770,11 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       return owner.buildHttpSpec();
     }
     if (server.mcpTransport === "stdio-bridge") {
-      // Note: in `per-session` mode, secrets ride in the subprocess env (never mcpServers.env).
-      // In `shared` mode, each session has a distinct owner URL/token, so if HTTP is disabled
-      // we pass bridge env vars scoped to this bridge invocation.
-      if (server.multiplex === "shared") {
-        const base = owner.buildStdioBridgeSpec(this.#bridgeBinPath);
-        const vars = owner.buildEnvSecretVars();
-        return {
-          ...base,
-          env: [...base.env, ...Object.entries(vars).map(([name, value]) => ({ name, value }))],
-        };
-      }
       return owner.buildStdioBridgeSpec(this.#bridgeBinPath);
     }
     // `auto`: prefer direct loopback HTTP when advertised; otherwise fall back to stdio bridge.
     if (client.capabilities.mcpHttp) {
       return owner.buildHttpSpec();
-    }
-    if (server.multiplex === "shared") {
-      const base = owner.buildStdioBridgeSpec(this.#bridgeBinPath);
-      const vars = owner.buildEnvSecretVars();
-      return {
-        ...base,
-        env: [...base.env, ...Object.entries(vars).map(([name, value]) => ({ name, value }))],
-      };
     }
     return owner.buildStdioBridgeSpec(this.#bridgeBinPath);
   }

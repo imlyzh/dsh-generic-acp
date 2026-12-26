@@ -260,29 +260,29 @@ describe("AcpProcessClient & AcpProcessPool integration with mock-acp-server", (
     }
   });
 
-  it("deduplicates concurrent shared launches without single-waiter abort killing peers, and isolates per-session", async () => {
+  it("deduplicates concurrent launches for the same sessionKey without single-waiter abort killing peers, and isolates distinct sessions", async () => {
     const dir = makeTempDir();
     const pool = new AcpProcessPool();
 
     try {
-      const sharedServer = makeMockServer({
-        id: "shared-srv",
-        multiplex: "shared",
+      const slowServer = makeMockServer({
+        id: "dedup-srv",
+        multiplex: "per-session",
         env: { MOCK_ACP_INIT_DELAY_MS: "150" },
       });
 
       const ac1 = new AbortController();
-      const p1 = pool.acquire(sharedServer, { sessionKey: "s1", cwd: dir, signal: ac1.signal });
-      const p2 = pool.acquire(sharedServer, { sessionKey: "s2", cwd: dir });
-      const p3 = pool.acquire(sharedServer, { sessionKey: "s3", cwd: dir });
+      const p1 = pool.acquire(slowServer, { sessionKey: "same-sess", cwd: dir, signal: ac1.signal });
+      const p2 = pool.acquire(slowServer, { sessionKey: "same-sess", cwd: dir });
+      const p3 = pool.acquire(slowServer, { sessionKey: "same-sess", cwd: dir });
 
-      // Abort caller 1 while shared launch is still in-flight.
+      // Abort caller 1 while in-flight launch for the same session is still pending.
       setTimeout(() => ac1.abort(new Error("caller1 aborted")), 30);
       await expect(p1).rejects.toThrow(/caller1 aborted/);
 
-      // Callers 2 and 3 still share the exact same launched subprocess.
+      // Callers 2 and 3 still share the exact same launched subprocess for that session.
       const [lease2, lease3] = await Promise.all([p2, p3]);
-      expect(lease2.mode).toBe("shared");
+      expect(lease2.mode).toBe("per-session");
       expect(lease2.client).toBe(lease3.client);
       expect(lease2.client.pid).toBe(lease3.client.pid);
       await lease2.release();
