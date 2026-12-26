@@ -607,7 +607,7 @@ export class AcpProcessClient {
   }
 
   async newSession(
-    params: { cwd: string; mcpServers?: AcpMcpServerSpec[] },
+    params: { cwd: string; mcpServers?: AcpMcpServerSpec[]; _meta?: Record<string, unknown> },
     options?: AcpRpcCallOptions,
   ): Promise<AcpSessionCreated> {
     const raw = await this.#peer.request(
@@ -615,6 +615,7 @@ export class AcpProcessClient {
       {
         cwd: params.cwd,
         mcpServers: params.mcpServers ?? [],
+        ...(params._meta ? { _meta: params._meta } : {}),
       },
       options,
     );
@@ -622,7 +623,7 @@ export class AcpProcessClient {
   }
 
   async loadSession(
-    params: { sessionId: string; cwd: string; mcpServers?: AcpMcpServerSpec[] },
+    params: { sessionId: string; cwd: string; mcpServers?: AcpMcpServerSpec[]; _meta?: Record<string, unknown> },
     options?: AcpRpcCallOptions,
   ): Promise<AcpSessionCreated> {
     const raw = await this.#peer.request(
@@ -631,6 +632,7 @@ export class AcpProcessClient {
         sessionId: params.sessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers ?? [],
+        ...(params._meta ? { _meta: params._meta } : {}),
       },
       options,
     );
@@ -638,7 +640,7 @@ export class AcpProcessClient {
   }
 
   async resumeSession(
-    params: { sessionId: string; cwd: string; mcpServers?: AcpMcpServerSpec[] },
+    params: { sessionId: string; cwd: string; mcpServers?: AcpMcpServerSpec[]; _meta?: Record<string, unknown> },
     options?: AcpRpcCallOptions,
   ): Promise<AcpSessionCreated> {
     const raw = await this.#peer.request(
@@ -647,6 +649,7 @@ export class AcpProcessClient {
         sessionId: params.sessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers ?? [],
+        ...(params._meta ? { _meta: params._meta } : {}),
       },
       options,
     );
@@ -654,7 +657,7 @@ export class AcpProcessClient {
   }
 
   async forkSession(
-    params: { sessionId: string; cwd: string; mcpServers?: AcpMcpServerSpec[] },
+    params: { sessionId: string; cwd: string; mcpServers?: AcpMcpServerSpec[]; _meta?: Record<string, unknown> },
     options?: AcpRpcCallOptions,
   ): Promise<AcpSessionCreated> {
     const raw = await this.#peer.request(
@@ -663,6 +666,7 @@ export class AcpProcessClient {
         sessionId: params.sessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers ?? [],
+        ...(params._meta ? { _meta: params._meta } : {}),
       },
       options,
     );

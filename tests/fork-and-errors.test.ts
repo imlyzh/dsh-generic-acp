@@ -641,4 +641,72 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
     }));
     expect(extractText(step2)).toContain("\"text\":\"42\"");
   });
+
+  it("isolates per-session MCP server names and omits MCP bridge on empty-tool auxiliary requests on shared processes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gacp-shared-aux-"));
+    tempDirs.push(dir);
+    const [server] = validateServerList([{
+      id: "shared-aux",
+      label: "Shared Aux Isolation",
+      command: process.execPath,
+      args: [MOCK_SERVER],
+      multiplex: "shared",
+      mcpTransport: "http",
+    }]);
+    const bridge = new PerSessionMcpBridge();
+    await bridge.start();
+    const pool = new AcpProcessPool();
+    const adapter = new GenericAcpLlmAdapter({
+      pool,
+      bridge,
+      catalog: new AcpCatalogService({ cacheFilePath: join(dir, "catalog.json") }),
+      defaultCwd: dir,
+    });
+    disposables.push(async () => {
+      await adapter.dispose();
+      await pool.dispose();
+      await bridge.stop();
+    });
+    adapter.setServers([server!]);
+
+    const tool = { name: "run_code", description: "Run", parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"] } };
+    // Run main session with run_code concurrently with a tool-less session-title auxiliary request.
+    const [mainStep1, auxChunks] = await Promise.all([
+      collectStream(adapter.stream({
+        provider: server!.providerId,
+        model: "mock-pro",
+        sessionId: "main-conv",
+        messages: [{ role: "user", content: "USE_MCP:run_code:{\"code\":\"1+1\"}" }],
+        tools: [tool],
+      })),
+      collectStream(adapter.stream({
+        provider: server!.providerId,
+        model: "mock-pro",
+        sessionId: "main-conv",
+        purpose: "session-title",
+        messages: [{ role: "user", content: "Generate title" }],
+        tools: [],
+      })),
+    ]);
+
+    const auxReply = extractText(auxChunks);
+    expect(auxReply).toContain("Generate title");
+    expect(auxReply).not.toContain("mcp=");
+
+    const toolEnd = mainStep1.find((c) => c.type === "block-end" && c.block.type === "tool-call");
+    expect(toolEnd).toBeDefined();
+    const callId = (toolEnd as Extract<StreamChunk, { type: "block-end" }> & { block: { id: string } }).block.id;
+    const mainStep2 = await collectStream(adapter.stream({
+      provider: server!.providerId,
+      model: "mock-pro",
+      sessionId: "main-conv",
+      messages: [
+        { role: "user", content: "USE_MCP:run_code:{\"code\":\"1+1\"}" },
+        { role: "assistant", content: [{ type: "tool-call", id: callId, name: "run_code", arguments: "{\"code\":\"1+1\"}" }] },
+        { role: "tool", toolCallId: callId, toolName: "run_code", content: "2" },
+      ],
+      tools: [tool],
+    }));
+    expect(extractText(mainStep2)).toContain("\"text\":\"2\"");
+  });
 });

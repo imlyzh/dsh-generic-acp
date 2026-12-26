@@ -492,7 +492,10 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     }
 
     const bridgeOwner = this.#bridge.createOwner({
-      serverName: `dsh-tools-${server.id}`,
+      // Unique per-session MCP server name prevents concurrent sessions or auxiliary requests
+      // (e.g. session-title with tools: []) on a shared ACP process from clobbering each other's
+      // registered tool list in upstream McpManagers.
+      serverName: `dsh-tools-${randomUUID().replace(/-/g, "").slice(0, 8)}`,
       tools: options.tools ?? [],
       sanitizeSchemas: server.sanitizeToolSchemas,
     });
@@ -513,6 +516,15 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     this.#catalog.recordCapabilities(server.id, lease.client.capabilities);
 
     const mcpSpec = this.#selectMcpSpec(server, lease.client, bridgeOwner);
+    const hasTools = (options.tools?.length ?? 0) > 0;
+    const sessionMcpServers: AcpMcpServerSpec[] = hasTools ? [mcpSpec] : [];
+    const sessionMeta: Record<string, unknown> | undefined =
+      server.customizationProfile === "agy-minimal"
+        ? {
+            disableBuiltInTools: true,
+            ...(hasTools ? { antigravity: { eagerMcpServers: [bridgeOwner.serverName] } } : {}),
+          }
+        : undefined;
 
     let created;
     let resumed = false;
@@ -522,7 +534,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     if (priorAcpSessionId && lease.client.capabilities.resumeSession) {
       try {
         created = await lease.client.resumeSession(
-          { sessionId: priorAcpSessionId, cwd, mcpServers: [mcpSpec] },
+          { sessionId: priorAcpSessionId, cwd, mcpServers: sessionMcpServers, ...(sessionMeta ? { _meta: sessionMeta } : {}) },
           { signal: options.signal },
         );
         resumed = true;
@@ -536,7 +548,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     } else if (priorAcpSessionId && lease.client.capabilities.loadSession) {
       try {
         created = await lease.client.loadSession(
-          { sessionId: priorAcpSessionId, cwd, mcpServers: [mcpSpec] },
+          { sessionId: priorAcpSessionId, cwd, mcpServers: sessionMcpServers, ...(sessionMeta ? { _meta: sessionMeta } : {}) },
           { signal: options.signal },
         );
         resumed = true;
@@ -558,7 +570,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       if (forkCandidate) {
         try {
           const forked = await lease.client.forkSession(
-            { sessionId: forkCandidate.acpSessionId, cwd, mcpServers: [mcpSpec] },
+            { sessionId: forkCandidate.acpSessionId, cwd, mcpServers: sessionMcpServers, ...(sessionMeta ? { _meta: sessionMeta } : {}) },
             { signal: options.signal },
           );
           if (forked.sessionId && forked.sessionId !== forkCandidate.acpSessionId) {
@@ -586,7 +598,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     if (!created) {
       try {
         created = await lease.client.newSession(
-          { cwd, mcpServers: [mcpSpec] },
+          { cwd, mcpServers: sessionMcpServers, ...(sessionMeta ? { _meta: sessionMeta } : {}) },
           { signal: options.signal },
         );
       } catch (err) {
