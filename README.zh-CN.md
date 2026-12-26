@@ -25,13 +25,13 @@
 ### 从源码构建并安装到 DSH
 
 ```bash
-git clone https://github.com/imlyzh/generic-acp.git
-cd generic-acp
+git clone https://github.com/imlyzh/dsh-generic-acp.git
+cd dsh-generic-acp
 pnpm install
 pnpm run build
 ```
 
-随后在 DSH 插件管理器中安装该目录（或发布到 npm 后安装 `@imlyzh/generic-acp`），启用插件并刷新 DSH 页面即可。
+随后在 DSH 插件管理器中安装该目录（或发布到 npm 后安装 `@imlyzh/dsh-generic-acp`），启用插件并刷新 DSH 页面即可。
 
 ## 快速上手
 

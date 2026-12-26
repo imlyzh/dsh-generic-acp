@@ -49,13 +49,13 @@ DeepSeek Harness (dsh-agent-loop / approvals / OS sandbox / PTC / Timeline)
 ### Install from GitHub / Local Clone
 
 ```bash
-git clone https://github.com/imlyzh/generic-acp.git
-cd generic-acp
+git clone https://github.com/imlyzh/dsh-generic-acp.git
+cd dsh-generic-acp
 pnpm install
 pnpm run build
 ```
 
-Then install the built package into your DSH profile using DSH's Plugin Manager (pointing to the local directory, or from npm once published as `@imlyzh/generic-acp`), enable it, and refresh the DSH Web/Desktop UI.
+Then install the built package into your DSH profile using DSH's Plugin Manager (pointing to the local directory, or from npm once published as `@imlyzh/dsh-generic-acp`), enable it, and refresh the DSH Web/Desktop UI.
 
 ## Quick Start
 

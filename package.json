@@ -1,5 +1,5 @@
 {
-  "name": "@imlyzh/generic-acp",
+  "name": "@imlyzh/dsh-generic-acp",
   "version": "0.3.0",
   "description": "Config-driven generic ACP v1 bridge for DeepSeek Harness: connect external ACP agents as symmetric main/subagent LLM providers with per-agent/model filtering and control policies.",
   "keywords": [
@@ -15,18 +15,18 @@
   "private": false,
   "repository": {
     "type": "git",
-    "url": "https://github.com/imlyzh/generic-acp.git"
+    "url": "https://github.com/imlyzh/dsh-generic-acp.git"
   },
-  "homepage": "https://github.com/imlyzh/generic-acp#readme",
+  "homepage": "https://github.com/imlyzh/dsh-generic-acp#readme",
   "bugs": {
-    "url": "https://github.com/imlyzh/generic-acp/issues"
+    "url": "https://github.com/imlyzh/dsh-generic-acp/issues"
   },
   "type": "module",
   "icon": "./icon.svg",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "generic-acp-mcp-bridge": "./bin/mcp-bridge.mjs"
+    "dsh-generic-acp-mcp-bridge": "./bin/mcp-bridge.mjs"
   },
   "exports": {
     ".": {

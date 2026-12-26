@@ -1,4 +1,4 @@
-export const PACKAGE_NAME = "@imlyzh/generic-acp";
+export const PACKAGE_NAME = "@imlyzh/dsh-generic-acp";
 export const REMOTE_SERVICE_NAME = "genericAcp";
 
 function isRecord(value: unknown): value is Record<string, unknown> {

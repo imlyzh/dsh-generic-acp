@@ -1,4 +1,4 @@
-# Generic ACP Bridge (`@imlyzh/generic-acp`)
+# Generic ACP Bridge (`@imlyzh/dsh-generic-acp`)
 
 Config-driven ACP v1 bridge for DeepSeek Harness with symmetric Lead/Subagent model routing, per-agent and per-model filtering, independent reasoning-effort controls, cross-platform process management, and strict DSH sandbox/approval preservation.
 

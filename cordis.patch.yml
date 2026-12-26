@@ -1,4 +1,4 @@
 - insert:
     - id: generic-acp
-      name: '@imlyzh/generic-acp'
+      name: '@imlyzh/dsh-generic-acp'
       inject: [llm]

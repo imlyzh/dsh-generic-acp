@@ -1,13 +1,13 @@
-/* DSH Web Client Settings UI for @imlyzh/generic-acp */
+/* DSH Web Client Settings UI for @imlyzh/dsh-generic-acp */
 window.__ModuleLoader__.load({
-  id: "@imlyzh/generic-acp",
+  id: "@imlyzh/dsh-generic-acp",
   factory(require) {
     const ReactMod = require("react");
     const React = ReactMod && ReactMod.default ? ReactMod.default : ReactMod;
     const { useState, useEffect, useCallback, useMemo } = React;
     const h = React.createElement;
 
-    const PACKAGE_NAME = "@imlyzh/generic-acp";
+    const PACKAGE_NAME = "@imlyzh/dsh-generic-acp";
     const API_PATH = "api/generic-acp";
 
     function apiUrl() {
