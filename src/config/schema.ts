@@ -59,6 +59,10 @@ export interface AcpServerConfig {
   nativeRefusalLimit?: number;
   /** Strip DSH host credential environment variables before spawning the external ACP process (default true). */
   scrubHostSecrets?: boolean;
+  /** Optional: sanitize MCP tool JSON Schemas (inline $ref, strip decorative keys, RE2-safe patterns). Default false. */
+  sanitizeToolSchemas?: boolean;
+  /** Optional: persist ACP session mappings to disk for cross-restart resume/load. Default false. */
+  persistSessions?: boolean;
   /** Disable this entry without deleting it from config. */
   enabled?: boolean;
   /** Per-turn prompt timeout in milliseconds (default 600_000). */
@@ -74,6 +78,8 @@ export interface GenericAcpPluginConfig {
   configFilePath?: string;
   /** Optional persistent thought-level / catalog cache path. Defaults to `~/.dsh/generic-acp-catalog-cache.json`. */
   cacheFilePath?: string;
+  /** Optional persistent cross-restart session store path. Defaults to `~/.dsh/generic-acp-sessions.json`. */
+  sessionStorePath?: string;
   /** Inline Cordis-configured ACP servers merged with configFilePath (inline entries cannot duplicate file ids). */
   servers?: Partial<AcpServerConfig>[];
   /** Default catalog probe timeout per RPC step in ms (default 20_000). */
@@ -95,6 +101,8 @@ export interface NormalizedAcpServerConfig extends AcpServerConfig {
   allowedNativeTools: string[];
   nativeRefusalLimit: number;
   scrubHostSecrets: boolean;
+  sanitizeToolSchemas: boolean;
+  persistSessions: boolean;
 }
 
 export const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -331,6 +339,16 @@ export function validateServerEntry(raw: unknown, index: number, issues: string[
     issues.push(`${prefix}.scrubHostSecrets must be a boolean`);
   }
 
+  const sanitizeToolSchemas = raw.sanitizeToolSchemas ?? false;
+  if (typeof sanitizeToolSchemas !== "boolean") {
+    issues.push(`${prefix}.sanitizeToolSchemas must be a boolean`);
+  }
+
+  const persistSessions = raw.persistSessions ?? false;
+  if (typeof persistSessions !== "boolean") {
+    issues.push(`${prefix}.persistSessions must be a boolean`);
+  }
+
   const defaultContextWindow = validatePositiveInt(raw.defaultContextWindow, "defaultContextWindow", false, issues, prefix);
   const promptTimeoutMs = validatePositiveInt(raw.promptTimeoutMs, "promptTimeoutMs", false, issues, prefix) ?? DEFAULT_PROMPT_TIMEOUT_MS;
   const cancelGraceMs = validatePositiveInt(raw.cancelGraceMs, "cancelGraceMs", false, issues, prefix) ?? DEFAULT_CANCEL_GRACE_MS;
@@ -360,6 +378,8 @@ export function validateServerEntry(raw: unknown, index: number, issues: string[
     allowedNativeTools,
     nativeRefusalLimit,
     scrubHostSecrets: scrubHostSecrets as boolean,
+    sanitizeToolSchemas: sanitizeToolSchemas as boolean,
+    persistSessions: persistSessions as boolean,
     defaultContextWindow,
     promptTimeoutMs,
     cancelGraceMs,
@@ -431,6 +451,8 @@ export const ServerConfigSchema: z<Partial<AcpServerConfig>> = z.object({
   allowedNativeTools: z.array(z.string()).default([]),
   nativeRefusalLimit: z.number().default(DEFAULT_NATIVE_REFUSAL_LIMIT),
   scrubHostSecrets: z.boolean().default(true),
+  sanitizeToolSchemas: z.boolean().default(false),
+  persistSessions: z.boolean().default(false),
   defaultContextWindow: z.number(),
   promptTimeoutMs: z.number().default(DEFAULT_PROMPT_TIMEOUT_MS),
   cancelGraceMs: z.number().default(DEFAULT_CANCEL_GRACE_MS),
@@ -440,6 +462,7 @@ export const ServerConfigSchema: z<Partial<AcpServerConfig>> = z.object({
 export const PluginConfigSchema: z<GenericAcpPluginConfig> = z.object({
   configFilePath: z.string(),
   cacheFilePath: z.string(),
+  sessionStorePath: z.string(),
   servers: z.array(ServerConfigSchema).default([]),
   probeTimeoutMs: z.number().default(DEFAULT_PROBE_TIMEOUT_MS),
   probeTtlMs: z.number().default(DEFAULT_PROBE_TTL_MS),

@@ -11,6 +11,7 @@
 - **DSH 保持唯一执行权威**：外部 ACP Agent 仅作为推理后端运行在每会话隔离的回环 MCP 桥后，所有文件读写、命令执行与子代理编排统一经过 DSH 审批、沙箱与会话日志。
 - **纯基础模型列表 + 独立思考强度**：自动折叠上游带强度后缀的模型变体为干净的基础模型列表，并在 DSH 选择器中独立提供每个模型精确支持的思考强度（`reasoning.efforts`）。
 - **统一设置页 + 单一数据源**：在 **设置 → 通用 ACP**（或 **插件** 页）中一站式完成预置选用、自定义添加、本机探测、Agent 开关、单模型勾选过滤（`hiddenModels`）与控制策略编辑，所有变更与模型选择器实时同步（单一配置文件 `~/.dsh/generic-acp.json`）。
+- **多模态图片与工具期宿主事件**：通过 DSH 附件服务将真实图片像素透传为 ACP/MCP `image` 块（纯文本 Agent 自动优雅降级），并将工具执行期间到达的子代理汇报、后台任务结果与系统提示封装为 `<dsh-mid-turn-events>` 一并送达模型。
 - **完善的定制与安全控制策略**：内置 `<dsh-tool-signatures>` 工具参数签名注入、宿主密钥环境变量剥离（`scrubHostSecrets`）、自定义 `policyPrompt`、可选原生工具白名单（`allowedNativeTools`）、连续未授权原生调用熔断（`ACP_NATIVE_TOOL_REFUSED`）以及可选的 CLI 净化 Profile。
 - **全平台支持（macOS / Linux / Windows）**：跨平台本机可执行文件探测（自动处理 `PATH`/`Path` 大小写与 `PATHEXT`，不假设 `npx`）、Windows `.cmd`/`.bat` 安全启动与防黑窗（`windowsHide: true`）、Windows 进程树清理（`taskkill /T /F`）以及跨平台原子配置写入。
 
@@ -53,6 +54,8 @@ pnpm run build
 - `allowedNativeTools`（默认 `[]`）：`ctx.llm` 路径下允许放行的外部原生工具白名单（留空表示全部拒绝）。
 - `nativeRefusalLimit`（默认 `3`，`0` 禁用）：外部 Agent 连续触发未授权原生工具权限请求达到阈值时自动熔断并报错 `ACP_NATIVE_TOOL_REFUSED`。
 - `scrubHostSecrets`（默认 `true`）：拉起外部子进程前自动剥离 DSH 宿主密钥环境变量，防止凭据泄露。
+- `sanitizeToolSchemas`（默认 `false`，可选开关）：开启后在 MCP `tools/list` 时自动展开 `$ref`/`$defs`、清理装饰字段并消毒非 RE2 正则，兼容严格 Schema 校验后端。
+- `persistSessions`（默认 `false`，可选开关）：开启后将会话映射原子写入 `~/.dsh/generic-acp-sessions.json`（`0o600`），DSH 重启后在前缀未压缩时自动尝试 `session/resume` / `session/load` 接续，失败时无缝回退新建。
 
 ## 开发与测试
 

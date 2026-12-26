@@ -11,6 +11,7 @@ English | [简体中文](./README.zh-CN.md)
 - **DSH Remains the Single Authority**: External ACP agents run purely as LLM backends behind a per-session loopback MCP bridge. Every filesystem edit, command execution, and subagent call flows through DSH's own approvals, OS sandbox, and session journal.
 - **Clean Model List + Independent Reasoning Efforts**: Effort-suffixed model variants exposed by upstream ACP servers are automatically collapsed into clean base models, with exact per-model reasoning efforts exposed independently in DSH's reasoning selector.
 - **Unified Settings UI + Single Source of Truth**: Manage agents, run connection probes, filter active agents and individual models (`hiddenModels`), and edit control policies from **Settings → Generic ACP** (backed by `~/.dsh/generic-acp.json`).
+- **Multimodal Images & Mid-Turn Host Events**: Passes real DSH image attachments through ACP `image` content blocks (with graceful fallback on text-only agents), returns multimodal MCP image tool results, and bundles mid-turn DSH host events (subagent completions, background jobs, reminders) inside `<dsh-mid-turn-events>`.
 - **Built-in Control & Isolation Policies**: Tool parameter signature injection (`<dsh-tool-signatures>`), host secret environment scrubbing, optional native tool allowlist, repeated unauthorized native-tool circuit breaker (`ACP_NATIVE_TOOL_REFUSED`), and optional CLI customization profiles.
 - **Cross-Platform (macOS / Linux / Windows)**: Native executable discovery across `PATH`/`Path` (`PATHEXT` aware) and standard user/package-manager directories without assuming `npx`, safe `.cmd`/`.bat` shim spawning (`windowsHide: true`), Windows process-tree cleanup, and cross-platform atomic file writes.
 
@@ -92,6 +93,8 @@ The plugin stores all server entries in `~/.dsh/generic-acp.json` (override base
 | `allowedNativeTools` | `string[]` | `[]` | Explicit allowlist of external native tools permitted on the `ctx.llm` path. |
 | `nativeRefusalLimit` | `number` | `3` | Abort turn with `ACP_NATIVE_TOOL_REFUSED` after N denied native tool attempts (`0` disables). |
 | `scrubHostSecrets` | `boolean` | `true` | Strip DSH host credential env vars before spawning the external ACP process. |
+| `sanitizeToolSchemas` | `boolean` | `false` | Optional: inline `$ref`/`$defs`, strip decorative JSON Schema fields, and sanitize non-RE2 regex patterns for strict backends. |
+| `persistSessions` | `boolean` | `false` | Optional: persist ACP session mappings to `~/.dsh/generic-acp-sessions.json` (`0o600`) to attempt `session/resume` / `session/load` across DSH restarts. |
 | `enabled` | `boolean` | `true` | Temporarily disable an agent without deleting its configuration. |
 
 ## Security & Compaction Architecture

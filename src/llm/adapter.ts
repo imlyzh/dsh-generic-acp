@@ -17,12 +17,12 @@ import {
   type PreparedAdapterCall as DshPreparedAdapterCall,
   type StreamChunk as DshStreamChunk,
 } from "@deepseek-ai/dsh-llm";
-import type { DshLogger, GenerateOptions, StreamChunk } from "../dsh-contracts.js";
+import type { DshLogger, GenerateOptions, ImageReader, StreamChunk } from "../dsh-contracts.js";
 import {
-  buildDeltaPrompt,
-  buildFullPrompt,
+  buildDeltaPromptBlocksAsync,
+  buildFullPromptBlocksAsync,
+  buildToolResultContentBlocksAsync,
   extractTrailingToolBatch,
-  formatToolResultPayload,
 } from "./transcript.js";
 import {
   capturePrefixSnapshot,
@@ -31,6 +31,7 @@ import {
   type SessionPrefixSnapshot,
   type UpstreamCompactionAlert,
 } from "./session-reuse.js";
+import type { AcpSessionStore } from "./session-store.js";
 import { AcpPromptTurn } from "./turn-runner.js";
 
 interface ActiveSessionState {
@@ -57,6 +58,9 @@ export interface GenericAcpLlmAdapterOptions {
   readonly pool: AcpProcessPool;
   readonly bridge: PerSessionMcpBridge;
   readonly catalog: AcpCatalogService;
+  readonly sessionStore?: AcpSessionStore;
+  readonly readImage?: ImageReader;
+  readonly canReadImages?: () => boolean;
   readonly logger?: DshLogger;
   readonly bridgeBinPath?: string;
   readonly defaultCwd?: string;
@@ -78,6 +82,9 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
   readonly #pool: AcpProcessPool;
   readonly #bridge: PerSessionMcpBridge;
   readonly #catalog: AcpCatalogService;
+  readonly #sessionStore?: AcpSessionStore;
+  readonly #readImage?: ImageReader;
+  readonly #canReadImages?: () => boolean;
   readonly #logger?: DshLogger;
   readonly #bridgeBinPath: string;
   readonly #defaultCwd: string;
@@ -95,6 +102,9 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     this.#pool = options.pool;
     this.#bridge = options.bridge;
     this.#catalog = options.catalog;
+    this.#sessionStore = options.sessionStore;
+    this.#readImage = options.readImage;
+    this.#canReadImages = options.canReadImages;
     this.#logger = options.logger;
     this.#bridgeBinPath = options.bridgeBinPath ?? defaultBridgeBinPath();
     this.#defaultCwd = options.defaultCwd ?? process.cwd();
@@ -131,7 +141,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     const hidden = new Set(server.hiddenModels);
     return discovered
       .filter((m) => !hidden.has(m.id))
-      .map((m) => this.#toModelInfo(provider, m));
+      .map((m) => this.#toModelInfo(provider, server, m));
   }
 
   /** Unfiltered model listing for Settings UI model toggles. */
@@ -149,13 +159,14 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     }
     const discovered = await this.#catalog.getModels(server, { signal }).catch(() => [] as DiscoveredAcpModel[]);
     const hit = discovered.find((m) => m.id === model);
+    const inputModalities = this.#resolveInputModalities(server);
     if (hit) {
       // Per DSH 0.4.0-alpha.1 spec, exact-route resolution omits `badge` and uses `context.contextWindow`.
       return {
         provider,
         id: hit.id,
         name: hit.name,
-        inputModalities: ["text"],
+        inputModalities,
         context: (hit.contextWindow ?? server.defaultContextWindow) ? { contextWindow: (hit.contextWindow ?? server.defaultContextWindow)! } : undefined,
         reasoning:
           hit.reasoningEfforts.length > 0
@@ -170,7 +181,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       provider,
       id: model,
       name: model,
-      inputModalities: ["text"],
+      inputModalities,
       context: server.defaultContextWindow ? { contextWindow: server.defaultContextWindow } : undefined,
     };
   }
@@ -225,8 +236,13 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     await prevTail;
 
     try {
-      let state = await this.#ensureSessionState(server, mapKey, sessionKey, options, gate, false);
+      let state = await this.#ensureSessionState(server, mapKey, sessionKey, options, gate, false, isEphemeral);
       state.bridgeOwner.updateTools(options.tools ?? []);
+      const imageOpts = {
+        imageSupported: state.lease.client.capabilities.promptImage,
+        readImage: this.#readImage,
+        signal: options.signal,
+      };
 
       // 1. Check if this request is a tool-result continuation for an active parked turn.
       if (state.activeTurn && !state.activeTurn.terminated && !state.activeTurn.promptSettled) {
@@ -234,12 +250,15 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         const batch = extractTrailingToolBatch(options.messages);
         const matched = batch.toolResults.filter((m) => m.toolCallId && parkedIds.has(m.toolCallId));
         if (parkedIds.size > 0 && matched.length === parkedIds.size) {
-          const resolutions = matched.map((m, idx) => {
-            const extra = idx === matched.length - 1 ? batch.trailingHostMessages : [];
-            const payload = formatToolResultPayload(m, extra);
-            return { callId: m.toolCallId!, content: payload.content, isError: payload.isError };
-          });
+          const resolutions = await Promise.all(
+            matched.map(async (m, idx) => {
+              const extra = idx === matched.length - 1 ? batch.trailingHostMessages : [];
+              const payload = await buildToolResultContentBlocksAsync(m, extra, imageOpts);
+              return { callId: m.toolCallId!, content: payload.content, isError: payload.isError };
+            }),
+          );
           state.prefixSnapshot = capturePrefixSnapshot(options.messages);
+          this.#persistSessionIfEnabled(server, mapKey, state, isEphemeral);
           yield* this.#observeTurnStream(server, state, true, state.activeTurn.resumeAfterTools(resolutions, options.signal));
           if (state.activeTurn.terminated) {
             state.activeTurn = undefined;
@@ -269,7 +288,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
             trigger: decision.trigger,
             reason: decision.reason,
           });
-          state = await this.#ensureSessionState(server, mapKey, sessionKey, options, gate, true);
+          state = await this.#ensureSessionState(server, mapKey, sessionKey, options, gate, true, isEphemeral);
           state.bridgeOwner.updateTools(options.tools ?? []);
         }
       }
@@ -278,10 +297,15 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       await this.#applySelection(server, state, options.model, options.reasoningEffort, options.signal);
 
       // 4. Build full or incremental delta prompt.
+      const effectiveImageOpts = {
+        imageSupported: state.lease.client.capabilities.promptImage,
+        readImage: this.#readImage,
+        signal: options.signal,
+      };
       const promptBlocks =
         wasWarmReuse && deltaStartIndex !== undefined && deltaStartIndex < options.messages.length
-          ? buildDeltaPrompt(options.messages.slice(deltaStartIndex))
-          : buildFullPrompt({
+          ? await buildDeltaPromptBlocksAsync(options.messages.slice(deltaStartIndex), effectiveImageOpts)
+          : await buildFullPromptBlocksAsync({
               system: options.system,
               messages: options.messages,
               tools: options.tools,
@@ -289,8 +313,10 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
               includeToolSignatures: server.includeToolSignatures,
               policyPrompt: server.policyPrompt,
               allowedNativeTools: server.allowedNativeTools,
+              ...effectiveImageOpts,
             });
       state.prefixSnapshot = capturePrefixSnapshot(options.messages);
+      this.#persistSessionIfEnabled(server, mapKey, state, isEphemeral);
 
       // 5. Run streaming ACP turn and watch usage waterline.
       const turn = new AcpPromptTurn({
@@ -358,6 +384,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     options: GenerateOptions,
     gate: Promise<void>,
     forceReset: boolean,
+    isEphemeral: boolean,
   ): Promise<ActiveSessionState> {
     const current = this.#sessions.get(mapKey);
     if (!forceReset && current && !current.lease.client.closed) {
@@ -365,8 +392,32 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     }
 
     // Only attempt session/resume or session/load when recovering a recycled process, NEVER on forceReset.
-    const priorAcpSessionId = forceReset ? undefined : current?.acpSessionId;
-    const priorSnapshot = forceReset ? undefined : current?.prefixSnapshot;
+    const cwd = server.cwd ?? this.#defaultCwd;
+    let priorAcpSessionId = forceReset ? undefined : current?.acpSessionId;
+    let priorSnapshot = forceReset ? undefined : current?.prefixSnapshot;
+    let priorModel = forceReset ? undefined : current?.currentModel;
+    let priorEffort = forceReset ? undefined : current?.currentEffort;
+    let fromDiskStore = false;
+
+    if (forceReset && server.persistSessions && this.#sessionStore && !isEphemeral) {
+      this.#sessionStore.delete(mapKey);
+    }
+
+    if (!forceReset && !priorAcpSessionId && !isEphemeral && server.persistSessions && this.#sessionStore) {
+      const persisted = this.#sessionStore.get(mapKey);
+      if (persisted && persisted.serverId === server.id && persisted.cwd === cwd && persisted.prefixSnapshot) {
+        const reuseDecision = decideSessionReuse(persisted.prefixSnapshot, options.messages);
+        if (reuseDecision.kind === "reuse") {
+          priorAcpSessionId = persisted.acpSessionId;
+          priorSnapshot = persisted.prefixSnapshot;
+          priorModel = persisted.model;
+          priorEffort = persisted.reasoningEffort;
+          fromDiskStore = true;
+        } else {
+          this.#sessionStore.delete(mapKey);
+        }
+      }
+    }
     if (current) {
       if (current.activeTurn && !current.activeTurn.terminated) {
         await current.activeTurn.abort("Resetting ACP session").catch(() => {});
@@ -382,18 +433,19 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     const bridgeOwner = this.#bridge.createOwner({
       serverName: `dsh-tools-${server.id}`,
       tools: options.tools ?? [],
+      sanitizeSchemas: server.sanitizeToolSchemas,
     });
 
     const secretEnv = server.multiplex === "per-session" ? bridgeOwner.buildEnvSecretVars() : undefined;
     const lease = await this.#pool.acquire(server, {
       sessionKey,
-      cwd: server.cwd ?? this.#defaultCwd,
+      cwd,
       env: secretEnv,
       signal: options.signal,
     });
+    this.#catalog.recordCapabilities(server.id, lease.client.capabilities);
 
     const mcpSpec = this.#selectMcpSpec(server, lease.client, bridgeOwner);
-    const cwd = server.cwd ?? this.#defaultCwd;
 
     let created;
     let resumed = false;
@@ -406,6 +458,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         resumed = true;
       } catch {
         created = undefined;
+        if (fromDiskStore) this.#sessionStore?.delete(mapKey);
       }
     } else if (priorAcpSessionId && lease.client.capabilities.loadSession) {
       try {
@@ -416,7 +469,10 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         resumed = true;
       } catch {
         created = undefined;
+        if (fromDiskStore) this.#sessionStore?.delete(mapKey);
       }
+    } else if (fromDiskStore) {
+      this.#sessionStore?.delete(mapKey);
     }
 
     if (!created) {
@@ -463,6 +519,8 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       acpSessionId: created.sessionId,
       bridgeOwner,
       prefixSnapshot: resumed ? priorSnapshot : undefined,
+      currentModel: resumed ? priorModel : undefined,
+      currentEffort: resumed ? priorEffort : undefined,
       tailPromise: gate,
     };
     this.#sessions.set(mapKey, state);
@@ -580,12 +638,37 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     }
   }
 
-  #toModelInfo(provider: string, model: DiscoveredAcpModel): DshLlmModelInfo {
+  #persistSessionIfEnabled(
+    server: NormalizedAcpServerConfig,
+    mapKey: string,
+    state: ActiveSessionState,
+    isEphemeral: boolean,
+  ): void {
+    if (isEphemeral || !server.persistSessions || !this.#sessionStore) return;
+    this.#sessionStore.set(mapKey, {
+      acpSessionId: state.acpSessionId,
+      serverId: server.id,
+      cwd: server.cwd ?? this.#defaultCwd,
+      ...(state.currentModel ? { model: state.currentModel } : {}),
+      ...(state.currentEffort ? { reasoningEffort: state.currentEffort } : {}),
+      ...(state.prefixSnapshot ? { prefixSnapshot: state.prefixSnapshot } : {}),
+      updatedAt: Date.now(),
+    });
+  }
+
+  #resolveInputModalities(server: NormalizedAcpServerConfig): readonly ("text" | "image")[] {
+    const hostCanRead = this.#canReadImages ? this.#canReadImages() : this.#readImage !== undefined;
+    if (!hostCanRead) return ["text"];
+    const serverSupports = this.#catalog.supportsPromptImage(server.id);
+    return serverSupports === false ? ["text"] : ["text", "image"];
+  }
+
+  #toModelInfo(provider: string, server: NormalizedAcpServerConfig, model: DiscoveredAcpModel): DshLlmModelInfo {
     return {
       provider,
       id: model.id,
       name: model.name,
-      inputModalities: ["text"],
+      inputModalities: this.#resolveInputModalities(server),
       badge: { text: "ACP", tone: "info" },
     };
   }

@@ -61,6 +61,7 @@ interface PersistedModelRecord {
 
 interface ServerCatalogState {
   updatedAt: number;
+  promptImage?: boolean;
   modelConfigId?: string;
   thoughtConfigId?: string;
   discoveredModels: PersistedModelRecord[];
@@ -479,8 +480,8 @@ export class AcpCatalogService {
 
     const probePromise = (async (): Promise<DiscoveredAcpModel[]> => {
       try {
-        const { created } = await this.#probeServerOnce(server, options?.signal);
-        this.#applySessionData(server, created);
+        const { capabilities, created } = await this.#probeServerOnce(server, options?.signal);
+        this.#applySessionData(server, created, capabilities);
         this.#probedAt.set(server.id, Date.now());
         this.#persistCacheToDisk();
         return this.#buildMergedModels(server);
@@ -543,7 +544,7 @@ export class AcpCatalogService {
     const startedAt = Date.now();
     try {
       const { capabilities, created } = await this.#probeServerOnce(server, signal);
-      this.#applySessionData(server, created);
+      this.#applySessionData(server, created, capabilities);
       this.#probedAt.set(server.id, Date.now());
       this.#persistCacheToDisk();
       const models = this.#buildMergedModels(server);
@@ -667,6 +668,26 @@ export class AcpCatalogService {
     }
   }
 
+  supportsPromptImage(serverId: string): boolean | undefined {
+    return this.#serverStates.get(serverId)?.promptImage;
+  }
+
+  recordCapabilities(serverId: string, capabilities: AcpCapabilities): void {
+    const existing = this.#serverStates.get(serverId);
+    if (existing) {
+      if (existing.promptImage === capabilities.promptImage) return;
+      this.#serverStates.set(serverId, { ...existing, promptImage: capabilities.promptImage, updatedAt: Date.now() });
+    } else {
+      this.#serverStates.set(serverId, {
+        updatedAt: Date.now(),
+        promptImage: capabilities.promptImage,
+        discoveredModels: [],
+        thoughtLevels: {},
+      });
+    }
+    this.#persistCacheToDisk();
+  }
+
   async #probeServerOnce(
     server: NormalizedAcpServerConfig,
     signal?: AbortSignal,
@@ -716,7 +737,11 @@ export class AcpCatalogService {
     }
   }
 
-  #applySessionData(server: NormalizedAcpServerConfig, created: AcpSessionCreated): void {
+  #applySessionData(
+    server: NormalizedAcpServerConfig,
+    created: AcpSessionCreated,
+    capabilities?: AcpCapabilities,
+  ): void {
     const extracted = extractFromSession(created);
     const existing = this.#serverStates.get(server.id);
 
@@ -812,6 +837,11 @@ export class AcpCatalogService {
 
     const nextState: ServerCatalogState = {
       updatedAt: Date.now(),
+      ...(capabilities !== undefined
+        ? { promptImage: capabilities.promptImage }
+        : existing?.promptImage !== undefined
+          ? { promptImage: existing.promptImage }
+          : {}),
       ...(extracted.modelConfigId !== undefined
         ? { modelConfigId: extracted.modelConfigId }
         : existing?.modelConfigId !== undefined

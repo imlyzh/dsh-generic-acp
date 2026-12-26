@@ -1,4 +1,30 @@
-import type { ContentBlock, RequestMessage, ToolSchema } from "../dsh-contracts.js";
+import type {
+  AcpPromptBlock,
+  ContentBlock,
+  ImageBlock,
+  ImageReader,
+  McpToolContentBlock,
+  RequestMessage,
+  ToolSchema,
+} from "../dsh-contracts.js";
+
+export const MID_TURN_EVENTS_OPEN = "<dsh-mid-turn-events>";
+export const MID_TURN_EVENTS_CLOSE = "</dsh-mid-turn-events>";
+export const MID_TURN_EVENTS_NOTICE =
+  "The following host events and context notifications (such as subagent completion reports, background job results, skill updates, or system reminders) were delivered by DSH during tool execution. They are NOT part of the tool output above; please read and handle them as well:";
+
+const ALLOWED_IMAGE_MEDIA_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+export interface ImageResolveOptions {
+  readonly imageSupported?: boolean;
+  readonly readImage?: ImageReader;
+  readonly signal?: AbortSignal;
+}
 
 export function extractTextFromMessage(message: RequestMessage): string {
   if (typeof message.content === "string") return message.content;
@@ -15,14 +41,90 @@ export function extractTextFromMessage(message: RequestMessage): string {
       const args = typeof block.arguments === "string" ? block.arguments : "{}";
       parts.push(`[ToolCall ${name}] ${args}`);
     } else if (block.type === "image") {
-      const att = (block as { attachment?: { path?: string; name?: string } }).attachment;
-      parts.push(`[Image: ${att?.path ?? att?.name ?? "attached"}]`);
+      const img = block as ImageBlock;
+      if (img.offloaded) {
+        parts.push("[Image offloaded by DSH; pixels not sent]");
+      } else {
+        const att = img.attachment;
+        parts.push(`[Image: ${att?.name ?? att?.path ?? att?.attachmentId ?? "attached"}]`);
+      }
     } else if (block.type === "file") {
       const att = (block as { attachment?: { path?: string; name?: string } }).attachment;
       parts.push(`[File: ${att?.path ?? att?.name ?? "attached"}]`);
     }
   }
   return parts.join("\n");
+}
+
+function extractImageBlocks(message: RequestMessage): ImageBlock[] {
+  if (typeof message.content === "string") return [];
+  const out: ImageBlock[] = [];
+  for (const block of message.content) {
+    if (block && typeof block === "object" && block.type === "image") {
+      out.push(block as ImageBlock);
+    }
+  }
+  return out;
+}
+
+export async function resolveImageBlock(
+  block: ImageBlock,
+  options: ImageResolveOptions = {},
+): Promise<AcpPromptBlock> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Image read aborted");
+  }
+  if (block.offloaded) {
+    return { type: "text", text: "[Image offloaded by DSH; pixels were not sent.]" };
+  }
+  const ref = block.attachment;
+  if (!ref) {
+    return { type: "text", text: "[Image reference missing attachment metadata; pixels not sent.]" };
+  }
+  if (!options.imageSupported || !options.readImage) {
+    const label = ref.name ?? ref.attachmentId ?? ref.path ?? "attached";
+    return {
+      type: "text",
+      text: `[Image omitted (${label}): upstream ACP agent or host attachment service does not support image pixels.]`,
+    };
+  }
+  try {
+    const stored = await options.readImage(ref, options.signal);
+    const mediaType = stored.ref?.mediaType ?? ref.mediaType ?? ref.mimeType ?? "";
+    const idMismatch =
+      ref.attachmentId !== undefined &&
+      stored.ref?.attachmentId !== undefined &&
+      stored.ref.attachmentId !== ref.attachmentId;
+    const bytesMismatch =
+      ref.bytes !== undefined &&
+      stored.data instanceof Uint8Array &&
+      stored.data.byteLength !== ref.bytes;
+    if (
+      !(stored.data instanceof Uint8Array) ||
+      stored.data.byteLength === 0 ||
+      !ALLOWED_IMAGE_MEDIA_TYPES.has(mediaType) ||
+      idMismatch ||
+      bytesMismatch
+    ) {
+      return {
+        type: "text",
+        text: "[Image omitted: host attachment payload failed integrity or media-type check.]",
+      };
+    }
+    return {
+      type: "image",
+      mimeType: mediaType,
+      data: Buffer.from(stored.data.buffer, stored.data.byteOffset, stored.data.byteLength).toString("base64"),
+    };
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+    const label = ref.name ?? ref.attachmentId ?? "attached";
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      type: "text",
+      text: `[Image omitted (${label}): failed to read image bytes (${detail}).]`,
+    };
+  }
 }
 
 function summarizeParamType(schema: unknown): string {
@@ -56,18 +158,19 @@ export function buildToolSignaturesBlock(tools?: readonly ToolSchema[]): string 
   ];
   for (const tool of tools) {
     const params = tool.parameters && typeof tool.parameters === "object" ? tool.parameters : {};
-    const props =
-      params.properties && typeof params.properties === "object" && !Array.isArray(params.properties)
-        ? (params.properties as Record<string, unknown>)
-        : {};
-    const reqSet = new Set(
-      Array.isArray(params.required) ? params.required.filter((r): r is string => typeof r === "string") : [],
+    const props = (params.properties && typeof params.properties === "object"
+      ? params.properties
+      : {}) as Record<string, unknown>;
+    const required = new Set<string>(
+      Array.isArray(params.required)
+        ? params.required.filter((r): r is string => typeof r === "string")
+        : [],
     );
-    const sigParts = Object.entries(props).map(([key, propSchema]) => {
-      const opt = reqSet.has(key) ? "" : "?";
-      return `${key}${opt}: ${summarizeParamType(propSchema)}`;
+    const argList = Object.entries(props).map(([name, propSchema]) => {
+      const opt = required.has(name) ? "" : "?";
+      return `${name}${opt}: ${summarizeParamType(propSchema)}`;
     });
-    lines.push(`- ${tool.name}(${sigParts.join(", ")})`);
+    lines.push(`- ${tool.name}(${argList.join(", ")})`);
   }
   lines.push("</dsh-tool-signatures>");
   return lines.join("\n");
@@ -128,17 +231,17 @@ function formatMessage(msg: RequestMessage): string {
   return `<dsh-message role="${msg.role}">\n${body}\n</dsh-message>`;
 }
 
-export function buildFullPrompt(
-  options: {
-    system?: string;
-    messages: readonly RequestMessage[];
-    tools?: readonly ToolSchema[];
-    mcpServerName: string;
-    includeToolSignatures?: boolean;
-    policyPrompt?: string;
-    allowedNativeTools?: readonly string[];
-  },
-): Array<{ type: "text"; text: string }> {
+export interface BuildFullPromptOptions {
+  system?: string;
+  messages: readonly RequestMessage[];
+  tools?: readonly ToolSchema[];
+  mcpServerName: string;
+  includeToolSignatures?: boolean;
+  policyPrompt?: string;
+  allowedNativeTools?: readonly string[];
+}
+
+export function buildFullPrompt(options: BuildFullPromptOptions): Array<{ type: "text"; text: string }> {
   const sections: string[] = [
     buildToolPolicyBlock(options.mcpServerName, options.tools, {
       allowedNativeTools: options.allowedNativeTools,
@@ -159,6 +262,75 @@ export function buildFullPrompt(
   return [{ type: "text", text: sections.join("\n\n") }];
 }
 
+async function appendMessagesAsPromptBlocks(
+  out: AcpPromptBlock[],
+  messages: readonly RequestMessage[],
+  imageOptions: ImageResolveOptions,
+): Promise<void> {
+  const pendingText: string[] = [];
+  const flushText = (): void => {
+    if (pendingText.length > 0) {
+      out.push({ type: "text", text: pendingText.join("\n\n") });
+      pendingText.length = 0;
+    }
+  };
+
+  for (const msg of messages) {
+    const formatted = formatMessage(msg);
+    if (formatted) pendingText.push(formatted);
+    const images = extractImageBlocks(msg);
+    if (images.length > 0) {
+      for (const img of images) {
+        const resolved = await resolveImageBlock(img, imageOptions);
+        if (resolved.type === "image") {
+          flushText();
+          out.push(resolved);
+        } else if (resolved.text) {
+          pendingText.push(resolved.text);
+        }
+      }
+    }
+  }
+  flushText();
+}
+
+export async function buildFullPromptBlocksAsync(
+  options: BuildFullPromptOptions & ImageResolveOptions,
+): Promise<AcpPromptBlock[]> {
+  const headerSections: string[] = [
+    buildToolPolicyBlock(options.mcpServerName, options.tools, {
+      allowedNativeTools: options.allowedNativeTools,
+      policyPrompt: options.policyPrompt,
+    }),
+  ];
+  if (options.includeToolSignatures !== false && options.tools && options.tools.length > 0) {
+    const sigBlock = buildToolSignaturesBlock(options.tools);
+    if (sigBlock) headerSections.push(sigBlock);
+  }
+  if (options.system?.trim()) {
+    headerSections.push(`<dsh-system>\n${options.system.trim()}\n</dsh-system>`);
+  }
+
+  const blocks: AcpPromptBlock[] = [{ type: "text", text: headerSections.join("\n\n") }];
+  await appendMessagesAsPromptBlocks(blocks, options.messages, {
+    imageSupported: options.imageSupported,
+    readImage: options.readImage,
+    signal: options.signal,
+  });
+
+  // Merge consecutive text blocks so simple text-only prompts remain a single compact text block.
+  const merged: AcpPromptBlock[] = [];
+  for (const b of blocks) {
+    const prev = merged[merged.length - 1];
+    if (b.type === "text" && prev && prev.type === "text") {
+      prev.text = `${prev.text}\n\n${b.text}`;
+    } else {
+      merged.push(b);
+    }
+  }
+  return merged;
+}
+
 export function buildDeltaPrompt(
   newMessages: readonly RequestMessage[],
 ): Array<{ type: "text"; text: string }> {
@@ -169,6 +341,15 @@ export function buildDeltaPrompt(
   }
   const text = sections.length > 0 ? sections.join("\n\n") : "Continue.";
   return [{ type: "text", text }];
+}
+
+export async function buildDeltaPromptBlocksAsync(
+  newMessages: readonly RequestMessage[],
+  imageOptions: ImageResolveOptions = {},
+): Promise<AcpPromptBlock[]> {
+  const blocks: AcpPromptBlock[] = [];
+  await appendMessagesAsPromptBlocks(blocks, newMessages, imageOptions);
+  return blocks.length > 0 ? blocks : [{ type: "text", text: "Continue." }];
 }
 
 export interface TrailingToolBatch {
@@ -204,6 +385,12 @@ export function extractTrailingToolBatch(messages: readonly RequestMessage[]): T
   return { toolResults, trailingHostMessages, startIndex };
 }
 
+export function formatMidTurnEventsText(trailingNotices: readonly RequestMessage[]): string {
+  const formatted = trailingNotices.map((m) => formatMessage(m)).filter(Boolean);
+  if (formatted.length === 0) return "";
+  return `${MID_TURN_EVENTS_OPEN}\n${MID_TURN_EVENTS_NOTICE}\n${formatted.join("\n")}\n${MID_TURN_EVENTS_CLOSE}`;
+}
+
 export function formatToolResultPayload(
   toolMessage: RequestMessage,
   trailingNotices: readonly RequestMessage[] = [],
@@ -211,14 +398,63 @@ export function formatToolResultPayload(
   const parts: string[] = [];
   const main = extractTextFromMessage(toolMessage).trim();
   if (main) parts.push(main);
-  for (const notice of trailingNotices) {
-    const text = extractTextFromMessage(notice).trim();
-    if (text) {
-      parts.push(`<dsh-host-notice role="${notice.role}">\n${text}\n</dsh-host-notice>`);
-    }
-  }
+  const midTurn = formatMidTurnEventsText(trailingNotices);
+  if (midTurn) parts.push(midTurn);
   return {
     content: parts.join("\n\n") || (toolMessage.isError ? "Tool execution failed." : "OK"),
+    isError: Boolean(toolMessage.isError),
+  };
+}
+
+/**
+ * Build multimodal MCP `tools/call` content blocks for a DSH tool result plus any mid-turn
+ * host events (`<dsh-mid-turn-events>`) delivered while the tool was executing.
+ */
+export async function buildToolResultContentBlocksAsync(
+  toolMessage: RequestMessage,
+  trailingNotices: readonly RequestMessage[] = [],
+  imageOptions: ImageResolveOptions = {},
+): Promise<{ content: McpToolContentBlock[]; isError: boolean }> {
+  const blocks: McpToolContentBlock[] = [];
+
+  if (typeof toolMessage.content === "string") {
+    if (toolMessage.content.trim().length > 0) {
+      blocks.push({ type: "text", text: toolMessage.content });
+    }
+  } else {
+    for (const block of toolMessage.content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text" && typeof block.text === "string") {
+        if (block.text.length > 0) blocks.push({ type: "text", text: block.text });
+      } else if (block.type === "image") {
+        const resolved = await resolveImageBlock(block as ImageBlock, imageOptions);
+        blocks.push(resolved);
+      } else if (block.type === "file") {
+        const att = (block as { attachment?: { path?: string; name?: string } }).attachment;
+        blocks.push({ type: "text", text: `[File: ${att?.path ?? att?.name ?? "attached"}]` });
+      }
+    }
+  }
+
+  const midTurnText = formatMidTurnEventsText(trailingNotices);
+  if (midTurnText) {
+    blocks.push({ type: "text", text: midTurnText });
+  }
+  for (const notice of trailingNotices) {
+    for (const img of extractImageBlocks(notice)) {
+      const resolved = await resolveImageBlock(img, imageOptions);
+      if (resolved.type === "image") {
+        blocks.push(resolved);
+      }
+    }
+  }
+
+  if (blocks.length === 0) {
+    blocks.push({ type: "text", text: toolMessage.isError ? "Tool execution failed." : "OK" });
+  }
+
+  return {
+    content: blocks,
     isError: Boolean(toolMessage.isError),
   };
 }

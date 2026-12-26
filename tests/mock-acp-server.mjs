@@ -6,6 +6,8 @@ const CAP_HTTP = process.env.MOCK_ACP_CAP_HTTP !== "0";
 const CAP_RESUME = process.env.MOCK_ACP_RESUME !== "0";
 const CAP_LOAD =
   process.env.MOCK_ACP_LOAD !== undefined ? process.env.MOCK_ACP_LOAD !== "0" : CAP_RESUME;
+const CAP_PROMPT_IMAGE = process.env.MOCK_ACP_PROMPT_IMAGE !== "0";
+const REJECT_RESUME = process.env.MOCK_ACP_REJECT_RESUME === "1";
 const DEFAULT_DELAY_MS = Math.max(0, Number(process.env.MOCK_ACP_DELAY_MS ?? "0") || 0);
 const INIT_DELAY_MS = Math.max(0, Number(process.env.MOCK_ACP_INIT_DELAY_MS ?? "0") || 0);
 const PROBE_LOG_PATH = process.env.MOCK_ACP_PROBE_LOG;
@@ -312,6 +314,9 @@ async function handlePrompt(id, params) {
     .filter((b) => b && typeof b === "object" && b.type === "text" && typeof b.text === "string")
     .map((b) => b.text)
     .join("\n");
+  const imageBlocks = blocks
+    .filter((b) => b && typeof b === "object" && b.type === "image")
+    .map((b) => ({ mimeType: b.mimeType, bytes: typeof b.data === "string" ? Buffer.from(b.data, "base64").length : 0 }));
 
   const promptState = { cancelled: false, wake: new Set() };
   activePrompts.set(sessionId, promptState);
@@ -414,6 +419,12 @@ async function handlePrompt(id, params) {
           : await callMcpOverStdio(server, mcpDirective.toolName, mcpDirective.args);
       parts.push(`mcp=${JSON.stringify(mcpRes)}`);
     }
+    if (imageBlocks.length > 0) {
+      parts.push(`images=${JSON.stringify(imageBlocks)}`);
+    }
+    if (session.resumedFrom) {
+      parts.push(`resumed=${session.resumedFrom}`);
+    }
 
     if (promptState.cancelled) {
       sendResult(id, { stopReason: "cancelled" });
@@ -474,6 +485,7 @@ async function handleRequest(msg) {
           loadSession: CAP_LOAD,
           sessionCapabilities: CAP_RESUME ? { resume: {} } : {},
           mcpCapabilities: { http: CAP_HTTP, sse: false },
+          promptCapabilities: { image: CAP_PROMPT_IMAGE },
         },
       });
       return;
@@ -492,7 +504,7 @@ async function handleRequest(msg) {
       return;
     }
     case "session/load": {
-      if (!CAP_LOAD) {
+      if (!CAP_LOAD || REJECT_RESUME) {
         sendError(id, -32601, "session/load is not supported");
         return;
       }
@@ -509,6 +521,7 @@ async function handleRequest(msg) {
           mcpServers: Array.isArray(params?.mcpServers) ? params.mcpServers : [],
           model: "mock-pro",
           thoughtLevel: "medium",
+          resumedFrom: `load:${sessionId}`,
         };
         sessions.set(sessionId, session);
       } else {
@@ -519,7 +532,7 @@ async function handleRequest(msg) {
       return;
     }
     case "session/resume": {
-      if (!CAP_RESUME) {
+      if (!CAP_RESUME || REJECT_RESUME) {
         sendError(id, -32601, "session/resume is not supported");
         return;
       }
@@ -536,6 +549,7 @@ async function handleRequest(msg) {
           mcpServers: Array.isArray(params?.mcpServers) ? params.mcpServers : [],
           model: "mock-pro",
           thoughtLevel: "medium",
+          resumedFrom: `resume:${sessionId}`,
         };
         sessions.set(sessionId, session);
       } else {

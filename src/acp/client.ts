@@ -47,6 +47,7 @@ export interface AcpCapabilities {
   loadSession: boolean;
   resumeSession: boolean;
   mcpHttp: boolean;
+  promptImage: boolean;
   raw: Record<string, unknown>;
 }
 
@@ -267,6 +268,11 @@ function parseCapabilities(rawResult: unknown): AcpCapabilities {
     : isRecord(agentCaps.mcp)
       ? agentCaps.mcp
       : {};
+  const promptCaps = isRecord(agentCaps.promptCapabilities)
+    ? agentCaps.promptCapabilities
+    : isRecord(agentCaps.prompt)
+      ? agentCaps.prompt
+      : {};
 
   const loadSession = Boolean(agentCaps.loadSession);
   const resumeSession = Boolean(
@@ -274,11 +280,13 @@ function parseCapabilities(rawResult: unknown): AcpCapabilities {
       (sessionCaps.resume !== undefined && sessionCaps.resume !== false && sessionCaps.resume !== null),
   );
   const mcpHttp = Boolean(mcpCaps.http);
+  const promptImage = Boolean(promptCaps.image);
 
   return {
     loadSession,
     resumeSession,
     mcpHttp,
+    promptImage,
     raw,
   };
 }

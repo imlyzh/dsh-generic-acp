@@ -39,6 +39,11 @@ export function resolveDefaultCachePath(): string {
   return join(base, "generic-acp-catalog-cache.json");
 }
 
+export function resolveDefaultSessionStorePath(): string {
+  const base = process.env.DSH_HOME?.trim() || join(homedir(), ".dsh");
+  return join(base, "generic-acp-sessions.json");
+}
+
 /**
  * Fail-closed config store inspired by 0xfe-project/eta:
  * - Missing file => empty server list (not an error).

@@ -1,6 +1,6 @@
 import type { AcpProcessClient, AcpPromptResult } from "../acp/client.js";
 import type { BridgeOwnerHandle, ParkedToolCall } from "../bridge/mcp-server.js";
-import type { FinishReason, StreamChunk, TokenUsage } from "../dsh-contracts.js";
+import type { AcpPromptBlock, FinishReason, McpToolContentBlock, StreamChunk, TokenUsage } from "../dsh-contracts.js";
 
 interface AsyncQueueItem {
   chunk?: StreamChunk;
@@ -282,7 +282,7 @@ export class AcpPromptTurn {
     this.#unsubPerm = undefined;
   }
 
-  start(promptBlocks: Array<Record<string, unknown>>, signal?: AbortSignal): AsyncIterable<StreamChunk> {
+  start(promptBlocks: readonly AcpPromptBlock[] | Array<Record<string, unknown>>, signal?: AbortSignal): AsyncIterable<StreamChunk> {
     // Gate external permission prompts on the LlmAdapter path: allow only our DSH MCP bridge
     // or explicitly allowlisted native tools; trip circuit breaker on repeated unauthorized attempts.
     this.#unsubPerm = this.#client.setSessionPermissionHandler(this.sessionId, (req) => {
@@ -327,7 +327,7 @@ export class AcpPromptTurn {
     });
 
     this.#promptPromise = this.#client.prompt(
-      { sessionId: this.sessionId, prompt: promptBlocks },
+      { sessionId: this.sessionId, prompt: promptBlocks as Array<Record<string, unknown>> },
       { timeoutMs: this.#promptTimeoutMs },
     );
 
@@ -362,7 +362,7 @@ export class AcpPromptTurn {
    * Resume this in-flight ACP turn after DSH executed the parked MCP tool calls.
    */
   resumeAfterTools(
-    resolutions: Array<{ callId: string; content: string; isError: boolean }>,
+    resolutions: Array<{ callId: string; content: string | readonly McpToolContentBlock[]; isError: boolean }>,
     signal?: AbortSignal,
   ): AsyncIterable<StreamChunk> {
     this.#nextBlockIndex = 0;

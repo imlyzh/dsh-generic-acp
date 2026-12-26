@@ -49,9 +49,43 @@ export interface ToolCallBlock {
   arguments: string;
 }
 
+export interface ImageAttachmentRef {
+  readonly attachmentId?: string;
+  readonly mediaType?: string;
+  readonly mimeType?: string;
+  readonly bytes?: number;
+  readonly width?: number;
+  readonly height?: number;
+  readonly name?: string;
+  readonly path?: string;
+}
+
+export interface StoredImageAttachment {
+  readonly ref: ImageAttachmentRef & { readonly mediaType: string };
+  readonly data: Uint8Array;
+}
+
+export type ImageReader = (
+  ref: ImageAttachmentRef,
+  signal?: AbortSignal,
+) => Promise<StoredImageAttachment>;
+
+export interface DshAttachmentService {
+  readImage(ref: ImageAttachmentRef, signal?: AbortSignal): Promise<StoredImageAttachment>;
+  imageHostPath?(ref: ImageAttachmentRef): string | undefined;
+}
+
+export type AcpPromptBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
+export type McpToolContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
 export interface ImageBlock {
   type: "image";
-  attachment?: { path?: string; mimeType?: string; name?: string };
+  attachment?: ImageAttachmentRef;
   offloaded?: true;
 }
 

@@ -1,7 +1,8 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { ToolSchema } from "../dsh-contracts.js";
+import type { McpToolContentBlock, ToolSchema } from "../dsh-contracts.js";
+import { sanitizeToolJsonSchema } from "./schema-sanitizer.js";
 
 export const MCP_BRIDGE_URL_ENV = "DSH_GENERIC_ACP_MCP_URL";
 export const MCP_BRIDGE_TOKEN_ENV = "DSH_GENERIC_ACP_MCP_TOKEN";
@@ -9,7 +10,7 @@ export const MCP_PROTOCOL_VERSION = "2025-06-18";
 export const MAX_MCP_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 
 export interface ParkedToolCallResult {
-  content: string;
+  content: string | readonly McpToolContentBlock[];
   isError?: boolean;
 }
 
@@ -18,7 +19,7 @@ export interface ParkedToolCall {
   readonly name: string;
   readonly rawArguments: string;
   readonly argumentsObj: Record<string, unknown>;
-  resolve(result: { content: string; isError?: boolean }): void;
+  resolve(result: ParkedToolCallResult): void;
   reject(err: Error): void;
 }
 
@@ -50,7 +51,7 @@ export interface BridgeOwnerHandle {
   readonly serverName: string;
   updateTools(tools: readonly ToolSchema[]): boolean;
   getParkedCalls(): ParkedToolCall[];
-  resolveParkedCall(callId: string, result: { content: string; isError?: boolean }): boolean;
+  resolveParkedCall(callId: string, result: ParkedToolCallResult): boolean;
   rejectAllParked(reason: Error): void;
   onToolCallParked(listener: (call: ParkedToolCall) => void): () => void;
   buildStdioBridgeSpec(
@@ -76,6 +77,7 @@ export interface BridgeOwnerHandle {
 export interface CreateBridgeOwnerOptions {
   serverName?: string;
   tools?: readonly ToolSchema[];
+  sanitizeSchemas?: boolean;
 }
 
 type JsonRpcId = string | number | null;
@@ -97,6 +99,7 @@ interface InternalOwnerState {
   readonly token: string;
   readonly url: string;
   readonly serverName: string;
+  readonly sanitizeSchemas: boolean;
   tools: ToolSchema[];
   toolsSignature: string;
   listChangedPending: boolean;
@@ -115,7 +118,10 @@ function computeToolsSignature(tools: readonly ToolSchema[]): string {
   );
 }
 
-function toMcpInputSchema(parameters: Record<string, unknown>): Record<string, unknown> {
+function toMcpInputSchema(parameters: Record<string, unknown>, sanitize: boolean): Record<string, unknown> {
+  if (sanitize) {
+    return sanitizeToolJsonSchema(parameters);
+  }
   if (typeof parameters.type === "string") {
     return parameters;
   }
@@ -352,6 +358,7 @@ export class PerSessionMcpBridge {
       token,
       url,
       serverName,
+      sanitizeSchemas: options?.sanitizeSchemas === true,
       tools: initialTools,
       toolsSignature: computeToolsSignature(initialTools),
       listChangedPending: false,
@@ -391,7 +398,7 @@ export class PerSessionMcpBridge {
         return [...state.parkedCalls.values()].map((entry) => entry.handle);
       },
 
-      resolveParkedCall(callId: string, result: { content: string; isError?: boolean }): boolean {
+      resolveParkedCall(callId: string, result: ParkedToolCallResult): boolean {
         const entry = state.parkedCalls.get(callId);
         if (!entry || entry.isSettled()) {
           return false;
@@ -646,7 +653,7 @@ export class PerSessionMcpBridge {
             tools: owner.tools.map((tool) => ({
               name: tool.name,
               description: tool.description,
-              inputSchema: toMcpInputSchema(tool.parameters),
+              inputSchema: toMcpInputSchema(tool.parameters, owner.sanitizeSchemas),
             })),
           },
         },
@@ -771,7 +778,7 @@ export class PerSessionMcpBridge {
       name: toolName,
       rawArguments,
       argumentsObj,
-      resolve(result: { content: string; isError?: boolean }): void {
+      resolve(result: ParkedToolCallResult): void {
         if (settled) return;
         settled = true;
         cleanup();
@@ -812,11 +819,14 @@ export class PerSessionMcpBridge {
       res.off("close", onResponseClose);
       if (res.writableEnded || res.destroyed) return;
 
+      const mcpContent: McpToolContentBlock[] = Array.isArray(result.content)
+        ? [...result.content]
+        : [{ type: "text", text: result.content }];
       const rpcResponse = {
         jsonrpc: "2.0",
         id: responseId,
         result: {
-          content: [{ type: "text", text: result.content }],
+          content: mcpContent.length > 0 ? mcpContent : [{ type: "text", text: "" }],
           isError: Boolean(result.isError),
         },
       };
