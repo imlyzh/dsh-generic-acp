@@ -1,6 +1,6 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { isAbsolute, join, posix, win32 } from "node:path";
 
 export interface DiscoveredExecutable {
   readonly path: string;
@@ -63,7 +63,7 @@ function normalizeDirForCompare(dir: string, platform: NodeJS.Platform): string 
 }
 
 function splitPathEntries(rawPath: string, platform: NodeJS.Platform): string[] {
-  const sep = platform === "win32" ? ";" : delimiter;
+  const sep = platform === "win32" ? ";" : ":";
   return rawPath
     .split(sep)
     .map((s) => s.trim().replace(/^"(.*)"$/, "$1"))
@@ -116,65 +116,66 @@ export function standardUserBinDirs(options: DiscoveryOptions = {}): string[] {
   const home = options.homeDir ?? homedir();
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
+  const joinPath = platform === "win32" ? win32.join : posix.join;
 
   if (platform === "win32") {
-    const appData = env.APPDATA || join(home, "AppData", "Roaming");
-    const localAppData = env.LOCALAPPDATA || join(home, "AppData", "Local");
+    const appData = env.APPDATA || joinPath(home, "AppData", "Roaming");
+    const localAppData = env.LOCALAPPDATA || joinPath(home, "AppData", "Local");
     return [
-      join(home, ".local", "bin"),
-      join(home, ".cargo", "bin"),
-      join(home, ".volta", "bin"),
-      join(home, ".bun", "bin"),
-      join(home, "scoop", "shims"),
-      join(localAppData, "pnpm"),
-      join(appData, "npm"),
-      join(localAppData, "Programs", "Antigravity", "bin"),
-      join(home, ".pi", "agent", "bin"),
+      joinPath(home, ".local", "bin"),
+      joinPath(home, ".cargo", "bin"),
+      joinPath(home, ".volta", "bin"),
+      joinPath(home, ".bun", "bin"),
+      joinPath(home, "scoop", "shims"),
+      joinPath(localAppData, "pnpm"),
+      joinPath(appData, "npm"),
+      joinPath(localAppData, "Programs", "Antigravity", "bin"),
+      joinPath(home, ".pi", "agent", "bin"),
     ];
   }
 
   if (platform === "darwin") {
     return [
-      join(home, ".local", "bin"),
+      joinPath(home, ".local", "bin"),
       "/opt/homebrew/bin",
       "/opt/homebrew/sbin",
       "/usr/local/bin",
-      join(home, ".cargo", "bin"),
-      join(home, ".volta", "bin"),
-      join(home, ".bun", "bin"),
-      join(home, ".nix-profile", "bin"),
+      joinPath(home, ".cargo", "bin"),
+      joinPath(home, ".volta", "bin"),
+      joinPath(home, ".bun", "bin"),
+      joinPath(home, ".nix-profile", "bin"),
       "/run/current-system/sw/bin",
       "/nix/var/nix/profiles/default/bin",
-      join(home, "Library", "pnpm"),
-      join(home, ".local", "share", "pnpm"),
-      join(home, ".npm-global", "bin"),
-      join(home, ".pi", "agent", "bin"),
-      join(home, ".antigravity", "bin"),
+      joinPath(home, "Library", "pnpm"),
+      joinPath(home, ".local", "share", "pnpm"),
+      joinPath(home, ".npm-global", "bin"),
+      joinPath(home, ".pi", "agent", "bin"),
+      joinPath(home, ".antigravity", "bin"),
     ];
   }
 
   // Linux & other POSIX systems
   return [
-    join(home, ".local", "bin"),
+    joinPath(home, ".local", "bin"),
     "/usr/local/bin",
     "/home/linuxbrew/.linuxbrew/bin",
-    join(home, ".cargo", "bin"),
-    join(home, ".volta", "bin"),
-    join(home, ".bun", "bin"),
-    join(home, ".nix-profile", "bin"),
+    joinPath(home, ".cargo", "bin"),
+    joinPath(home, ".volta", "bin"),
+    joinPath(home, ".bun", "bin"),
+    joinPath(home, ".nix-profile", "bin"),
     "/run/current-system/sw/bin",
     "/nix/var/nix/profiles/default/bin",
-    join(home, ".local", "share", "pnpm"),
-    join(home, ".npm-global", "bin"),
-    join(home, ".pi", "agent", "bin"),
-    join(home, ".antigravity", "bin"),
+    joinPath(home, ".local", "share", "pnpm"),
+    joinPath(home, ".npm-global", "bin"),
+    joinPath(home, ".pi", "agent", "bin"),
+    joinPath(home, ".antigravity", "bin"),
   ];
 }
 
 export function buildEnrichedPath(options: DiscoveryOptions = {}): string {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const sep = platform === "win32" ? ";" : delimiter;
+  const sep = platform === "win32" ? ";" : ":";
   const existing = splitPathEntries(getPathEnvValue(env, platform), platform);
   const seen = new Set<string>(existing.map((d) => normalizeDirForCompare(d, platform)));
   const merged = [...existing];

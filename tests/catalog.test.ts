@@ -128,7 +128,9 @@ describe("AcpCatalogService", () => {
       await client.dispose();
     }
 
-    expect(statSync(cacheFilePath).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(statSync(cacheFilePath).mode & 0o777).toBe(0o600);
+    }
 
     // Verify effort resolution mappings on mock-pro and mock-fast.
     expect(catalog.resolveEffortValue(server, "mock-pro", "minimal")).toEqual({

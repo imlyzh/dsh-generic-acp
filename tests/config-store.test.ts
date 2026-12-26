@@ -126,7 +126,9 @@ describe("AcpConfigStore", () => {
       { id: "codex", label: "Codex", command: "codex-acp", args: ["--stdio"] },
     ]);
     expect(saved).toHaveLength(1);
-    expect(statSync(filePath).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(statSync(filePath).mode & 0o777).toBe(0o600);
+    }
 
     const loaded = store.load();
     expect(loaded.ok).toBe(true);
@@ -143,7 +145,9 @@ describe("AcpConfigStore", () => {
 
     const afterRemove = store.remove("codex");
     expect(afterRemove.map((s) => s.id)).toEqual(["agy"]);
-    expect(statSync(filePath).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(statSync(filePath).mode & 0o777).toBe(0o600);
+    }
   });
 
   it("locks writes and refuses to silently overwrite malformed JSON files", () => {

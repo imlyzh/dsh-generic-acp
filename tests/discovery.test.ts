@@ -1,13 +1,17 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { discoverLocalExecutable, resolveCommandForSpawn } from "../src/config/discovery.js";
 import { BUILTIN_ACP_PRESETS, resolveBuiltinPresets } from "../src/config/presets.js";
 
 function makeExe(filePath: string): void {
-  writeFileSync(filePath, "#!/bin/sh\nexit 0\n", "utf8");
-  chmodSync(filePath, 0o755);
+  if (process.platform === "win32") {
+    writeFileSync(filePath, "@echo off\r\nexit /b 0\r\n", "utf8");
+  } else {
+    writeFileSync(filePath, "#!/bin/sh\nexit 0\n", "utf8");
+    chmodSync(filePath, 0o755);
+  }
 }
 
 describe("Local native ACP agent discovery (PATH + user bin dirs, no npx)", () => {
@@ -34,14 +38,20 @@ describe("Local native ACP agent discovery (PATH + user bin dirs, no npx)", () =
     mkdirSync(customPathDir, { recursive: true });
     mkdirSync(localBin, { recursive: true });
 
-    const codexInPath = join(customPathDir, "codex-acp");
-    const agyInUserBin = join(localBin, "agy");
-    const piInUserBin = join(localBin, "pi");
+    const ext = process.platform === "win32" ? ".cmd" : "";
+    const codexInPath = join(customPathDir, `codex-acp${ext}`);
+    const agyInUserBin = join(localBin, `agy${ext}`);
+    const piInUserBin = join(localBin, `pi${ext}`);
     makeExe(codexInPath);
     makeExe(agyInUserBin);
     makeExe(piInUserBin);
 
-    const opts = { env: { PATH: `${customPathDir}:/usr/bin:/bin` }, homeDir: home, platform: "darwin" as const };
+    const opts = {
+      env: process.platform === "win32"
+        ? { Path: customPathDir, PATHEXT: ".EXE;.CMD;.BAT" }
+        : { PATH: [customPathDir, "/usr/bin", "/bin"].join(delimiter) },
+      homeDir: home,
+    };
 
     expect(discoverLocalExecutable(["codex-acp"], opts)).toEqual({ path: codexInPath, source: "path" });
     expect(discoverLocalExecutable(["agy"], opts)).toEqual({ path: agyInUserBin, source: "user-bin" });
