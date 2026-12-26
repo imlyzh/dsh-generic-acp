@@ -10,6 +10,7 @@ export interface PersistedAcpSessionRecord {
   readonly model?: string;
   readonly reasoningEffort?: string;
   readonly prefixSnapshot?: SessionPrefixSnapshot;
+  readonly lastAssistantHash?: string;
   readonly updatedAt: number;
 }
 
@@ -84,6 +85,10 @@ export class AcpSessionStore {
     return this.#entries.size;
   }
 
+  entries(): Array<[string, PersistedAcpSessionRecord]> {
+    return [...this.#entries.entries()];
+  }
+
   #evictOverflow(): void {
     if (this.#entries.size <= this.#maxEntries) return;
     const sorted = [...this.#entries.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
@@ -115,6 +120,7 @@ export class AcpSessionStore {
           ...(typeof val.model === "string" ? { model: val.model } : {}),
           ...(typeof val.reasoningEffort === "string" ? { reasoningEffort: val.reasoningEffort } : {}),
           ...(isRecord(val.prefixSnapshot) ? { prefixSnapshot: val.prefixSnapshot as unknown as SessionPrefixSnapshot } : {}),
+          ...(typeof val.lastAssistantHash === "string" ? { lastAssistantHash: val.lastAssistantHash } : {}),
           updatedAt,
         });
       }

@@ -56,6 +56,8 @@ pnpm run build
 - `scrubHostSecrets`（默认 `true`）：拉起外部子进程前自动剥离 DSH 宿主密钥环境变量，防止凭据泄露。
 - `sanitizeToolSchemas`（默认 `false`，可选开关）：开启后在 MCP `tools/list` 时自动展开 `$ref`/`$defs`、清理装饰字段并消毒非 RE2 正则，兼容严格 Schema 校验后端。
 - `persistSessions`（默认 `false`，可选开关）：开启后将会话映射原子写入 `~/.dsh/generic-acp-sessions.json`（`0o600`），DSH 重启后在前缀未压缩时自动尝试 `session/resume` / `session/load` 接续，失败时无缝回退新建。
+- **原生 `session/fork` 优先与安全回退**：当新 DSH 会话（如分叉或侧聊）从空闲父会话的精确 HEAD 切点分叉且上游支持 `sessionCapabilities.fork` 时，自动走 `session/fork` 并仅发增量消息；切点不符、触发压缩或 RPC 失败时无缝回退 `session/new` + 完整历史重放。
+- **限流与配额错误友好提示**：自动识别上游 `429` / `RESOURCE_EXHAUSTED` / 配额耗尽等错误（错误码 `ACP_RATE_LIMITED`），仅在报错明确给出重置时间或等待秒数时换算展示（绝不臆测重置周期），并自动脱敏凭据信息。
 
 ## 开发与测试
 

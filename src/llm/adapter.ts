@@ -28,24 +28,41 @@ import {
   capturePrefixSnapshot,
   decideSessionReuse,
   detectUpstreamCompactionCliff,
+  evaluateForkCandidate,
+  hashAssistantOutput,
   type SessionPrefixSnapshot,
   type UpstreamCompactionAlert,
 } from "./session-reuse.js";
+import { formatAcpError } from "./error-format.js";
 import type { AcpSessionStore } from "./session-store.js";
 import { AcpPromptTurn } from "./turn-runner.js";
 
 interface ActiveSessionState {
   readonly serverId: string;
   readonly sessionKey: string;
+  readonly cwd: string;
   lease: PooledClientLease;
   acpSessionId: string;
   bridgeOwner: BridgeOwnerHandle;
   activeTurn?: AcpPromptTurn;
   prefixSnapshot?: SessionPrefixSnapshot;
+  lastAssistantHash?: string;
+  pendingForkDeltaStartIndex?: number;
   lastInputTokens?: number;
   currentModel?: string;
   currentEffort?: string;
+  updatedAt: number;
   tailPromise: Promise<void>;
+}
+
+interface ForkCandidate {
+  readonly acpSessionId: string;
+  readonly deltaStartIndex: number;
+  readonly matchedDurableCount: number;
+  readonly fromMemory: boolean;
+  readonly updatedAt: number;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
 }
 
 function defaultBridgeBinPath(): string {
@@ -258,8 +275,17 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
             }),
           );
           state.prefixSnapshot = capturePrefixSnapshot(options.messages);
+          state.lastAssistantHash = undefined;
+          state.updatedAt = Date.now();
           this.#persistSessionIfEnabled(server, mapKey, state, isEphemeral);
-          yield* this.#observeTurnStream(server, state, true, state.activeTurn.resumeAfterTools(resolutions, options.signal));
+          yield* this.#observeTurnStream(
+            server,
+            mapKey,
+            state,
+            true,
+            isEphemeral,
+            state.activeTurn.resumeAfterTools(resolutions, options.signal),
+          );
           if (state.activeTurn.terminated) {
             state.activeTurn = undefined;
           }
@@ -275,7 +301,11 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       //    ACP session and launch a fresh one so external ACP context is wiped cleanly.
       let deltaStartIndex: number | undefined;
       let wasWarmReuse = false;
-      if (state.prefixSnapshot) {
+      if (state.pendingForkDeltaStartIndex !== undefined) {
+        deltaStartIndex = state.pendingForkDeltaStartIndex;
+        state.pendingForkDeltaStartIndex = undefined;
+        wasWarmReuse = true;
+      } else if (state.prefixSnapshot) {
         const decision = decideSessionReuse(state.prefixSnapshot, options.messages);
         if (decision.kind === "reuse") {
           deltaStartIndex = decision.deltaStartIndex;
@@ -305,7 +335,9 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       const promptBlocks =
         wasWarmReuse && deltaStartIndex !== undefined && deltaStartIndex < options.messages.length
           ? await buildDeltaPromptBlocksAsync(options.messages.slice(deltaStartIndex), effectiveImageOpts)
-          : await buildFullPromptBlocksAsync({
+          : wasWarmReuse && deltaStartIndex !== undefined
+            ? await buildDeltaPromptBlocksAsync([], effectiveImageOpts)
+            : await buildFullPromptBlocksAsync({
               system: options.system,
               messages: options.messages,
               tools: options.tools,
@@ -316,6 +348,8 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
               ...effectiveImageOpts,
             });
       state.prefixSnapshot = capturePrefixSnapshot(options.messages);
+      state.lastAssistantHash = undefined;
+      state.updatedAt = Date.now();
       this.#persistSessionIfEnabled(server, mapKey, state, isEphemeral);
 
       // 5. Run streaming ACP turn and watch usage waterline.
@@ -329,7 +363,14 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         nativeRefusalLimit: server.nativeRefusalLimit,
       });
       state.activeTurn = turn;
-      yield* this.#observeTurnStream(server, state, wasWarmReuse, turn.start(promptBlocks, options.signal));
+      yield* this.#observeTurnStream(
+        server,
+        mapKey,
+        state,
+        wasWarmReuse,
+        isEphemeral,
+        turn.start(promptBlocks, options.signal),
+      );
       if (turn.terminated) {
         state.activeTurn = undefined;
       }
@@ -343,11 +384,22 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
 
   async *#observeTurnStream(
     server: NormalizedAcpServerConfig,
+    mapKey: string,
     state: ActiveSessionState,
     wasWarmReuse: boolean,
+    isEphemeral: boolean,
     stream: AsyncIterable<StreamChunk>,
   ): AsyncIterable<StreamChunk> {
+    const assistantParts: string[] = [];
     for await (const chunk of stream) {
+      if (chunk.type === "block-end") {
+        if (chunk.block.type === "text" && typeof chunk.block.text === "string" && chunk.block.text.trim()) {
+          assistantParts.push(chunk.block.text.trim());
+        } else if (chunk.block.type === "tool-call") {
+          const tc = chunk.block as { name?: string; arguments?: string };
+          assistantParts.push(`[tool-call:${tc.name ?? ""}:${tc.arguments ?? "{}"}]`);
+        }
+      }
       if (chunk.type === "usage") {
         const currentInput = chunk.usage.inputTokens;
         if (
@@ -373,6 +425,13 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
           state.lastInputTokens = currentInput;
         }
       }
+      if (chunk.type === "finish" && (chunk.reason.kind === "stop" || chunk.reason.kind === "max-tokens")) {
+        if (assistantParts.length > 0) {
+          state.lastAssistantHash = hashAssistantOutput(assistantParts);
+        }
+        state.updatedAt = Date.now();
+        this.#persistSessionIfEnabled(server, mapKey, state, isEphemeral);
+      }
       yield chunk;
     }
   }
@@ -395,6 +454,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     const cwd = server.cwd ?? this.#defaultCwd;
     let priorAcpSessionId = forceReset ? undefined : current?.acpSessionId;
     let priorSnapshot = forceReset ? undefined : current?.prefixSnapshot;
+    let priorAssistantHash = forceReset ? undefined : current?.lastAssistantHash;
     let priorModel = forceReset ? undefined : current?.currentModel;
     let priorEffort = forceReset ? undefined : current?.currentEffort;
     let fromDiskStore = false;
@@ -410,6 +470,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         if (reuseDecision.kind === "reuse") {
           priorAcpSessionId = persisted.acpSessionId;
           priorSnapshot = persisted.prefixSnapshot;
+          priorAssistantHash = persisted.lastAssistantHash;
           priorModel = persisted.model;
           priorEffort = persisted.reasoningEffort;
           fromDiskStore = true;
@@ -437,18 +498,27 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     });
 
     const secretEnv = server.multiplex === "per-session" ? bridgeOwner.buildEnvSecretVars() : undefined;
-    const lease = await this.#pool.acquire(server, {
-      sessionKey,
-      cwd,
-      env: secretEnv,
-      signal: options.signal,
-    });
+    let lease: PooledClientLease;
+    try {
+      lease = await this.#pool.acquire(server, {
+        sessionKey,
+        cwd,
+        env: secretEnv,
+        signal: options.signal,
+      });
+    } catch (err) {
+      bridgeOwner.dispose();
+      throw this.#formatSessionFailure(err, options.signal);
+    }
     this.#catalog.recordCapabilities(server.id, lease.client.capabilities);
 
     const mcpSpec = this.#selectMcpSpec(server, lease.client, bridgeOwner);
 
     let created;
     let resumed = false;
+    let forkedDeltaStartIndex: number | undefined;
+    let forkedModel: string | undefined;
+    let forkedEffort: string | undefined;
     if (priorAcpSessionId && lease.client.capabilities.resumeSession) {
       try {
         created = await lease.client.resumeSession(
@@ -456,7 +526,10 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
           { signal: options.signal },
         );
         resumed = true;
-      } catch {
+      } catch (err) {
+        this.#logger?.info?.(
+          `generic-acp(${server.id}): session/resume failed for ${priorAcpSessionId}, falling back to fresh session: ${formatAcpError(err, { stage: "session" }).rawSummary}`,
+        );
         created = undefined;
         if (fromDiskStore) this.#sessionStore?.delete(mapKey);
       }
@@ -467,7 +540,10 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
           { signal: options.signal },
         );
         resumed = true;
-      } catch {
+      } catch (err) {
+        this.#logger?.info?.(
+          `generic-acp(${server.id}): session/load failed for ${priorAcpSessionId}, falling back to fresh session: ${formatAcpError(err, { stage: "session" }).rawSummary}`,
+        );
         created = undefined;
         if (fromDiskStore) this.#sessionStore?.delete(mapKey);
       }
@@ -475,11 +551,49 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       this.#sessionStore?.delete(mapKey);
     }
 
+    // Native `session/fork` fast-path for brand-new DSH sessions (e.g. subagent_fork or /side):
+    // requires strict cut-point match against an idle parent session; fails safe to `session/new` + replay.
+    if (!created && !forceReset && !priorAcpSessionId && !isEphemeral && lease.client.capabilities.sessionFork) {
+      const forkCandidate = this.#findBestForkCandidate(server, mapKey, cwd, options.messages);
+      if (forkCandidate) {
+        try {
+          const forked = await lease.client.forkSession(
+            { sessionId: forkCandidate.acpSessionId, cwd, mcpServers: [mcpSpec] },
+            { signal: options.signal },
+          );
+          if (forked.sessionId && forked.sessionId !== forkCandidate.acpSessionId) {
+            created = forked;
+            forkedDeltaStartIndex = forkCandidate.deltaStartIndex;
+            forkedModel = forkCandidate.model;
+            forkedEffort = forkCandidate.reasoningEffort;
+            this.#logger?.info?.(
+              `generic-acp(${server.id}): forked ${forkCandidate.acpSessionId} -> ${forked.sessionId} (deltaStart=${forkedDeltaStartIndex})`,
+            );
+          } else {
+            this.#logger?.warn?.(
+              `generic-acp(${server.id}): session/fork returned parent sessionId unchanged; falling back to session/new`,
+            );
+          }
+        } catch (err) {
+          this.#logger?.info?.(
+            `generic-acp(${server.id}): session/fork from ${forkCandidate.acpSessionId} failed, falling back to session/new + replay: ${formatAcpError(err, { stage: "session" }).rawSummary}`,
+          );
+          created = undefined;
+        }
+      }
+    }
+
     if (!created) {
-      created = await lease.client.newSession(
-        { cwd, mcpServers: [mcpSpec] },
-        { signal: options.signal },
-      );
+      try {
+        created = await lease.client.newSession(
+          { cwd, mcpServers: [mcpSpec] },
+          { signal: options.signal },
+        );
+      } catch (err) {
+        bridgeOwner.dispose();
+        await lease.release().catch(() => {});
+        throw this.#formatSessionFailure(err, options.signal);
+      }
     }
 
     const changed = this.#catalog.learnFromSession(server, created);
@@ -515,16 +629,122 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     const state: ActiveSessionState = {
       serverId: server.id,
       sessionKey,
+      cwd,
       lease,
       acpSessionId: created.sessionId,
       bridgeOwner,
       prefixSnapshot: resumed ? priorSnapshot : undefined,
-      currentModel: resumed ? priorModel : undefined,
-      currentEffort: resumed ? priorEffort : undefined,
+      lastAssistantHash: resumed ? priorAssistantHash : undefined,
+      pendingForkDeltaStartIndex: forkedDeltaStartIndex,
+      currentModel: resumed ? priorModel : forkedModel,
+      currentEffort: resumed ? priorEffort : forkedEffort,
+      updatedAt: Date.now(),
       tailPromise: gate,
     };
     this.#sessions.set(mapKey, state);
     return state;
+  }
+
+  #findBestForkCandidate(
+    server: NormalizedAcpServerConfig,
+    targetMapKey: string,
+    cwd: string,
+    childMessages: readonly GenerateOptions["messages"][number][],
+  ): ForkCandidate | undefined {
+    const seenAcpIds = new Set<string>();
+    let best: ForkCandidate | undefined;
+
+    const consider = (cand: {
+      acpSessionId: string;
+      prefixSnapshot?: SessionPrefixSnapshot;
+      lastAssistantHash?: string;
+      fromMemory: boolean;
+      updatedAt: number;
+      model?: string;
+      reasoningEffort?: string;
+    }): void => {
+      if (!cand.acpSessionId || seenAcpIds.has(cand.acpSessionId) || !cand.prefixSnapshot) return;
+      seenAcpIds.add(cand.acpSessionId);
+      const evaluated = evaluateForkCandidate(cand.prefixSnapshot, cand.lastAssistantHash, childMessages);
+      if (!evaluated.eligible || evaluated.deltaStartIndex === undefined || evaluated.matchedDurableCount === undefined) {
+        return;
+      }
+      const next: ForkCandidate = {
+        acpSessionId: cand.acpSessionId,
+        deltaStartIndex: evaluated.deltaStartIndex,
+        matchedDurableCount: evaluated.matchedDurableCount,
+        fromMemory: cand.fromMemory,
+        updatedAt: cand.updatedAt,
+        model: cand.model,
+        reasoningEffort: cand.reasoningEffort,
+      };
+      if (!best) {
+        best = next;
+        return;
+      }
+      if (next.matchedDurableCount !== best.matchedDurableCount) {
+        if (next.matchedDurableCount > best.matchedDurableCount) best = next;
+        return;
+      }
+      if (next.fromMemory !== best.fromMemory) {
+        if (next.fromMemory) best = next;
+        return;
+      }
+      if (next.updatedAt > best.updatedAt) {
+        best = next;
+      }
+    };
+
+    // 1. Live in-memory sessions (skip in-flight sessions to avoid forking partial turns).
+    for (const [key, sess] of this.#sessions.entries()) {
+      if (key === targetMapKey) continue;
+      if (sess.serverId !== server.id || sess.cwd !== cwd) continue;
+      if (sess.activeTurn && !sess.activeTurn.terminated) continue;
+      consider({
+        acpSessionId: sess.acpSessionId,
+        prefixSnapshot: sess.prefixSnapshot,
+        lastAssistantHash: sess.lastAssistantHash,
+        fromMemory: true,
+        updatedAt: sess.updatedAt,
+        model: sess.currentModel,
+        reasoningEffort: sess.currentEffort,
+      });
+    }
+
+    // 2. Persisted on-disk sessions (when `persistSessions` is enabled).
+    if (server.persistSessions && this.#sessionStore) {
+      for (const [key, rec] of this.#sessionStore.entries()) {
+        if (key === targetMapKey) continue;
+        if (rec.serverId !== server.id || rec.cwd !== cwd) continue;
+        consider({
+          acpSessionId: rec.acpSessionId,
+          prefixSnapshot: rec.prefixSnapshot,
+          lastAssistantHash: rec.lastAssistantHash,
+          fromMemory: false,
+          updatedAt: rec.updatedAt,
+          model: rec.model,
+          reasoningEffort: rec.reasoningEffort,
+        });
+      }
+    }
+
+    return best;
+  }
+
+  #formatSessionFailure(err: unknown, signal?: AbortSignal): Error {
+    if (err instanceof LlmError) return err;
+    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      return LlmError.fromFailure({
+        code: "ABORTED",
+        message: err instanceof Error ? err.message : "ACP session setup aborted",
+      });
+    }
+    const formatted = formatAcpError(err, { stage: "session" });
+    return LlmError.fromFailure({
+      code: formatted.code,
+      message: formatted.message,
+      ...(formatted.retryAfterMs !== undefined ? { providerRetryAfterMs: formatted.retryAfterMs } : {}),
+    });
   }
 
   #selectMcpSpec(
@@ -544,7 +764,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         const vars = owner.buildEnvSecretVars();
         return {
           ...base,
-          env: Object.entries(vars).map(([name, value]) => ({ name, value })),
+          env: [...base.env, ...Object.entries(vars).map(([name, value]) => ({ name, value }))],
         };
       }
       return owner.buildStdioBridgeSpec(this.#bridgeBinPath);
@@ -558,7 +778,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       const vars = owner.buildEnvSecretVars();
       return {
         ...base,
-        env: Object.entries(vars).map(([name, value]) => ({ name, value })),
+        env: [...base.env, ...Object.entries(vars).map(([name, value]) => ({ name, value }))],
       };
     }
     return owner.buildStdioBridgeSpec(this.#bridgeBinPath);
@@ -648,10 +868,11 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
     this.#sessionStore.set(mapKey, {
       acpSessionId: state.acpSessionId,
       serverId: server.id,
-      cwd: server.cwd ?? this.#defaultCwd,
+      cwd: state.cwd,
       ...(state.currentModel ? { model: state.currentModel } : {}),
       ...(state.currentEffort ? { reasoningEffort: state.currentEffort } : {}),
       ...(state.prefixSnapshot ? { prefixSnapshot: state.prefixSnapshot } : {}),
+      ...(state.lastAssistantHash ? { lastAssistantHash: state.lastAssistantHash } : {}),
       updatedAt: Date.now(),
     });
   }

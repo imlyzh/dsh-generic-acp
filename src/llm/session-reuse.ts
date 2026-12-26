@@ -173,6 +173,105 @@ export function decideSessionReuse(
   return { kind: "reuse", deltaStartIndex };
 }
 
+function extractComparableAssistantText(messages: readonly RequestMessage[]): string {
+  const parts: string[] = [];
+  for (const msg of messages) {
+    if (typeof msg.content === "string") {
+      if (msg.content.trim()) parts.push(msg.content.trim());
+      continue;
+    }
+    for (const block of msg.content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+        parts.push(block.text.trim());
+      } else if (block.type === "tool-call") {
+        const name = typeof block.name === "string" ? block.name : "";
+        const args = typeof block.arguments === "string" ? block.arguments : "{}";
+        parts.push(`[tool-call:${name}:${args}]`);
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+/** Compute a stable hash of emitted assistant output (text + tool-calls, excluding internal reasoning). */
+export function hashAssistantOutput(textParts: readonly string[]): string {
+  const normalized = textParts.map((t) => t.trim()).filter(Boolean).join("\n");
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+}
+
+export interface ForkCandidateEvaluation {
+  readonly eligible: boolean;
+  readonly deltaStartIndex?: number;
+  readonly matchedDurableCount?: number;
+  readonly reason?: string;
+}
+
+/**
+ * Strictly verify whether a candidate parent session is at the EXACT fork cut-point for `childMessages`.
+ *
+ * Guarantees zero cross-talk / leakage:
+ * 1. Parent must have non-empty durable history and no compaction checkpoint changes in child.
+ * 2. Every durable message in `parentSnapshot` must match `childMessages` in order and content hash.
+ *    (If parent already advanced past the fork point, its durable prefix is longer or diverges -> rejected.)
+ * 3. If parent recorded its completed last-turn assistant output hash, the immediately following assistant
+ *    message(s) in `childMessages` must match that exact output so upstream HEAD equals the fork cut-point,
+ *    and `deltaStartIndex` advances past them so only brand-new child tail messages are sent.
+ */
+export function evaluateForkCandidate(
+  parentSnapshot: SessionPrefixSnapshot,
+  parentLastAssistantHash: string | undefined,
+  childMessages: readonly RequestMessage[],
+): ForkCandidateEvaluation {
+  if (parentSnapshot.durable.length === 0) {
+    return { eligible: false, reason: "parent snapshot has no durable messages" };
+  }
+
+  const reuse = decideSessionReuse(parentSnapshot, childMessages);
+  if (reuse.kind !== "reuse") {
+    return { eligible: false, reason: reuse.reason };
+  }
+
+  const childDurable = extractDurableMessages(childMessages);
+  let matchedCount = parentSnapshot.durable.length;
+  let deltaStartIndex = reuse.deltaStartIndex;
+
+  if (parentLastAssistantHash !== undefined) {
+    const trailingAssistants: RequestMessage[] = [];
+    let cursor = matchedCount;
+    while (cursor < childDurable.length && childDurable[cursor]?.role === "assistant") {
+      const origIdx = childDurable[cursor]!.originalIndex;
+      const msg = childMessages[origIdx];
+      if (msg) trailingAssistants.push(msg);
+      cursor += 1;
+    }
+    if (trailingAssistants.length === 0) {
+      return {
+        eligible: false,
+        reason: "child history is missing parent's completed assistant turn at HEAD",
+      };
+    }
+    const childAssistantHash = hashAssistantOutput([extractComparableAssistantText(trailingAssistants)]);
+    if (childAssistantHash !== parentLastAssistantHash) {
+      return {
+        eligible: false,
+        reason: "child assistant turn at cut-point does not match parent's HEAD output",
+      };
+    }
+    matchedCount = cursor;
+    const lastAssistantDurable = childDurable[cursor - 1];
+    if (lastAssistantDurable) {
+      deltaStartIndex = lastAssistantDurable.originalIndex + 1;
+    }
+  }
+
+  return {
+    eligible: true,
+    deltaStartIndex,
+    matchedDurableCount: matchedCount,
+  };
+}
+
 export interface UpstreamCompactionAlert {
   readonly providerId: string;
   readonly acpSessionId: string;

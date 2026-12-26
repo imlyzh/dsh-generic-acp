@@ -42,6 +42,8 @@ export interface BuildStdioBridgeSpecOptions {
   urlEnv?: string;
   tokenEnv?: string;
   includeEnv?: boolean;
+  nodeExecutable?: string;
+  isElectron?: boolean;
 }
 
 export interface BridgeOwnerHandle {
@@ -425,6 +427,9 @@ export class PerSessionMcpBridge {
       ): StdioBridgeSpec {
         const urlEnv = specOptions?.urlEnv?.trim();
         const tokenEnv = specOptions?.tokenEnv?.trim();
+        const command = specOptions?.nodeExecutable ?? process.execPath;
+        const needsElectronRunAsNode =
+          specOptions?.isElectron ?? Boolean((process.versions as Record<string, string | undefined>).electron);
         const args: string[] = [bridgeBinPath];
         if (urlEnv) {
           args.push("--url-env", urlEnv);
@@ -432,16 +437,20 @@ export class PerSessionMcpBridge {
         if (tokenEnv) {
           args.push("--token-env", tokenEnv);
         }
-        const env: Array<{ name: string; value: string }> = specOptions?.includeEnv
-          ? [
-              { name: urlEnv || MCP_BRIDGE_URL_ENV, value: state.url },
-              { name: tokenEnv || MCP_BRIDGE_TOKEN_ENV, value: state.token },
-            ]
-          : [];
+        const env: Array<{ name: string; value: string }> = [];
+        if (needsElectronRunAsNode) {
+          env.push({ name: "ELECTRON_RUN_AS_NODE", value: "1" });
+        }
+        if (specOptions?.includeEnv) {
+          env.push(
+            { name: urlEnv || MCP_BRIDGE_URL_ENV, value: state.url },
+            { name: tokenEnv || MCP_BRIDGE_TOKEN_ENV, value: state.token },
+          );
+        }
         return {
           type: "stdio",
           name: state.serverName,
-          command: process.execPath,
+          command,
           args,
           env,
         };

@@ -47,6 +47,7 @@ export * from "./catalog/catalog.js";
 export * from "./llm/transcript.js";
 export * from "./llm/session-reuse.js";
 export * from "./llm/session-store.js";
+export * from "./llm/error-format.js";
 export * from "./llm/turn-runner.js";
 export * from "./llm/adapter.js";
 export * from "./subagent/native-provider.js";

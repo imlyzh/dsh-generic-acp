@@ -46,6 +46,7 @@ export interface AcpConfigOption {
 export interface AcpCapabilities {
   loadSession: boolean;
   resumeSession: boolean;
+  sessionFork: boolean;
   mcpHttp: boolean;
   promptImage: boolean;
   raw: Record<string, unknown>;
@@ -279,12 +280,17 @@ function parseCapabilities(rawResult: unknown): AcpCapabilities {
     agentCaps.resumeSession ||
       (sessionCaps.resume !== undefined && sessionCaps.resume !== false && sessionCaps.resume !== null),
   );
+  const sessionFork = Boolean(
+    agentCaps.forkSession ||
+      (sessionCaps.fork !== undefined && sessionCaps.fork !== false && sessionCaps.fork !== null),
+  );
   const mcpHttp = Boolean(mcpCaps.http);
   const promptImage = Boolean(promptCaps.image);
 
   return {
     loadSession,
     resumeSession,
+    sessionFork,
     mcpHttp,
     promptImage,
     raw,
@@ -645,6 +651,22 @@ export class AcpProcessClient {
       options,
     );
     return parseSessionCreated(raw, params.sessionId);
+  }
+
+  async forkSession(
+    params: { sessionId: string; cwd: string; mcpServers?: AcpMcpServerSpec[] },
+    options?: AcpRpcCallOptions,
+  ): Promise<AcpSessionCreated> {
+    const raw = await this.#peer.request(
+      "session/fork",
+      {
+        sessionId: params.sessionId,
+        cwd: params.cwd,
+        mcpServers: params.mcpServers ?? [],
+      },
+      options,
+    );
+    return parseSessionCreated(raw);
   }
 
   async setConfigOption(

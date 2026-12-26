@@ -1,6 +1,7 @@
 import type { AcpProcessClient, AcpPromptResult } from "../acp/client.js";
 import type { BridgeOwnerHandle, ParkedToolCall } from "../bridge/mcp-server.js";
 import type { AcpPromptBlock, FinishReason, McpToolContentBlock, StreamChunk, TokenUsage } from "../dsh-contracts.js";
+import { formatAcpError } from "./error-format.js";
 
 interface AsyncQueueItem {
   chunk?: StreamChunk;
@@ -54,12 +55,48 @@ function extractToolIdentifiers(toolCall?: Record<string, unknown>): string[] {
       out.push(val.trim());
     }
   }
+  const rawInput = toolCall.rawInput;
+  for (const container of [rawInput, toolCall.args]) {
+    if (container && typeof container === "object" && !Array.isArray(container)) {
+      const r = container as Record<string, unknown>;
+      const rawServer = r.server ?? r.serverName ?? r.ServerName;
+      const rawTool = r.tool ?? r.toolName ?? r.ToolName;
+      const server = typeof rawServer === "string" ? rawServer.trim() : "";
+      const tool = typeof rawTool === "string" ? rawTool.trim() : "";
+      if (server && tool) {
+        out.push(`${server}:${tool}`);
+      } else if (tool) {
+        out.push(tool);
+      }
+    }
+  }
   return out;
 }
 
-function isBridgeToolRequest(identifiers: readonly string[], serverName: string): boolean {
+function isBridgeToolRequest(
+  toolCall: Record<string, unknown> | undefined,
+  identifiers: readonly string[],
+  serverName: string,
+): boolean {
   if (!serverName) return false;
   const normalized = serverName.replace(/[^a-zA-Z0-9_]/g, "_");
+  for (const container of [toolCall?.rawInput, toolCall?.args]) {
+    if (container && typeof container === "object" && !Array.isArray(container)) {
+      const r = container as Record<string, unknown>;
+      const server = r.server ?? r.serverName ?? r.ServerName;
+      if (typeof server === "string" && (server.trim() === serverName || server.trim() === normalized)) {
+        return true;
+      }
+    }
+  }
+  const meta = toolCall?._meta;
+  if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+    const m = meta as Record<string, unknown>;
+    const server = m.server ?? m.mcpServer ?? m.ServerName;
+    if (typeof server === "string" && (server.trim() === serverName || server.trim() === normalized)) {
+      return true;
+    }
+  }
   for (const id of identifiers) {
     if (
       id.includes(serverName) ||
@@ -70,6 +107,22 @@ function isBridgeToolRequest(identifiers: readonly string[], serverName: string)
     }
   }
   return false;
+}
+
+function mergeToolCallMetadata(
+  base?: Record<string, unknown>,
+  incoming?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!base && !incoming) return undefined;
+  const merged: Record<string, unknown> = { ...(base ?? {}) };
+  if (incoming) {
+    for (const [k, v] of Object.entries(incoming)) {
+      if (v !== undefined && v !== null && v !== "") {
+        merged[k] = v;
+      }
+    }
+  }
+  return merged;
 }
 
 function isAllowedNativeTool(identifiers: readonly string[], allowedLower: ReadonlySet<string>): boolean {
@@ -101,6 +154,7 @@ export class AcpPromptTurn {
   readonly #nativeRefusalLimit: number;
   #nativeRefusals = 0;
   readonly #refusedNativeNames: string[] = [];
+  readonly #knownToolCalls = new Map<string, Record<string, unknown>>();
 
   #queue: AsyncQueueItem[] = [];
   #waiters: Array<() => void> = [];
@@ -242,6 +296,15 @@ export class AcpPromptTurn {
       this.#appendDelta("reasoning", extractChunkText(update));
     } else if (kind === "agent_message_chunk") {
       this.#appendDelta("text", extractChunkText(update));
+    } else if (kind === "tool_call" || kind === "tool_call_update") {
+      // Cache tool-call metadata by toolCallId so subsequent minimal `session/request_permission`
+      // payloads (which omit title/rawInput and only send `{ toolCallId, kind, status }`) can be
+      // accurately correlated to our bridged DSH MCP server.
+      const id = typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
+      if (id) {
+        const merged = mergeToolCallMetadata(this.#knownToolCalls.get(id), update);
+        if (merged) this.#knownToolCalls.set(id, merged);
+      }
     }
     // Tool updates for bridged MCP calls are delivered authoritatively via onToolCallParked.
   }
@@ -286,16 +349,28 @@ export class AcpPromptTurn {
     // Gate external permission prompts on the LlmAdapter path: allow only our DSH MCP bridge
     // or explicitly allowlisted native tools; trip circuit breaker on repeated unauthorized attempts.
     this.#unsubPerm = this.#client.setSessionPermissionHandler(this.sessionId, (req) => {
-      const identifiers = extractToolIdentifiers(req.toolCall);
+      const toolCallId =
+        typeof req.toolCall?.toolCallId === "string" ? req.toolCall.toolCallId.trim() : "";
+      const effectiveToolCall = mergeToolCallMetadata(
+        toolCallId ? this.#knownToolCalls.get(toolCallId) : undefined,
+        req.toolCall,
+      );
+      const identifiers = extractToolIdentifiers(effectiveToolCall);
       if (
-        isBridgeToolRequest(identifiers, this.bridgeOwner.serverName) ||
+        isBridgeToolRequest(effectiveToolCall, identifiers, this.bridgeOwner.serverName) ||
         isAllowedNativeTool(identifiers, this.#allowedNativeLower)
       ) {
-        const allowOpt = req.options.find((o) => o.kind === "allow_once" || o.kind === "allow_always");
+        const allowOpt =
+          req.options.find((o) => o.kind === "allow_once") ??
+          req.options.find((o) => o.kind === "allow_always");
         if (allowOpt) return { outcome: { outcome: "selected", optionId: allowOpt.optionId } };
       }
 
-      const label = identifiers[0] ?? "unknown-native-tool";
+      const fallbackKind =
+        typeof effectiveToolCall?.kind === "string" && effectiveToolCall.kind.trim()
+          ? `kind:${effectiveToolCall.kind.trim()}`
+          : "unknown-native-tool";
+      const label = identifiers[0] ?? fallbackKind;
       this.#nativeRefusals += 1;
       this.#refusedNativeNames.push(label);
 
@@ -347,10 +422,14 @@ export class AcpPromptTurn {
         }
       },
       (err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err);
+        const formatted = formatAcpError(err, { stage: "prompt" });
         this.#finishTurn({
           kind: "error",
-          failure: { code: "ACP_PROMPT_ERROR", message },
+          failure: {
+            code: formatted.code,
+            message: formatted.message,
+            ...(formatted.retryAfterMs !== undefined ? { providerRetryAfterMs: formatted.retryAfterMs } : {}),
+          },
         });
       },
     );

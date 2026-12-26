@@ -89,13 +89,13 @@ describe("Customization profiles, secret scrubbing, and prompt policies (v0.3.0)
     expect(prepared.extraArgs).toEqual(["--add-dir", join(baseDir, "agy-test"), "--agent", MANAGED_AGY_AGENT_NAME]);
     expect(prepared.extraEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("100%");
 
-    const agentMd = readFileSync(join(baseDir, "agy-test", "agents", MANAGED_AGY_AGENT_NAME, "agent.md"), "utf8");
+    const agentMd = readFileSync(join(baseDir, "agy-test", ".agents", "agents", MANAGED_AGY_AGENT_NAME, "agent.md"), "utf8");
     expect(agentMd).toContain("excludeDefaultComponents: true");
     expect(agentMd).toContain("inheritCustomizations: false");
     expect(agentMd).toContain("inheritMcp: false");
     expect(agentMd).toContain("  - generate_image");
 
-    const hooksJson = JSON.parse(readFileSync(join(baseDir, "agy-test", "hooks.json"), "utf8")) as {
+    const hooksJson = JSON.parse(readFileSync(join(baseDir, "agy-test", ".agents", "hooks.json"), "utf8")) as {
       hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string; timeout: number }> }> };
     };
     expect(hooksJson.hooks.PreToolUse).toHaveLength(1);
@@ -103,7 +103,7 @@ describe("Customization profiles, secret scrubbing, and prompt policies (v0.3.0)
     expect(hooksJson.hooks.PreToolUse[0].matcher).not.toContain("generate_image");
     expect(hooksJson.hooks.PreToolUse[0].hooks[0].timeout).toBe(15);
 
-    const hookScript = join(baseDir, "agy-test", "pre-tool-deny.mjs");
+    const hookScript = join(baseDir, "agy-test", ".agents", "pre-tool-deny.mjs");
     expect(existsSync(hookScript)).toBe(true);
     const out = execFileSync(process.execPath, [hookScript], { encoding: "utf8" });
     expect(JSON.parse(out)).toMatchObject({ decision: "deny" });

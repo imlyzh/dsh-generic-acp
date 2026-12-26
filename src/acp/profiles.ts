@@ -88,10 +88,10 @@ export function resolveProfilesBaseDir(): string {
 }
 
 function buildAgyAgentMarkdown(allowedNativeTools: readonly string[]): string {
-  const toolsBlock =
-    allowedNativeTools.length > 0
-      ? ["tools:", ...allowedNativeTools.map((t) => `  - ${t}`)]
-      : ["tools: []"];
+  // Keep minimal `read_file` declared (strictly gated by PreToolUse hook unless allowlisted)
+  // so agy keeps tool-calling plumbing active for session MCP bridges.
+  const toolSet = new Set<string>(["read_file", ...allowedNativeTools.map((t) => t.trim()).filter(Boolean)]);
+  const toolsBlock = ["tools:", ...[...toolSet].map((t) => `  - ${t}`)];
   return [
     "---",
     `name: ${MANAGED_AGY_AGENT_NAME}`,
@@ -125,7 +125,7 @@ function buildAgyPreToolDenyScript(): string {
  */
 export function prepareCustomizationProfile(
   server: NormalizedAcpServerConfig,
-  options: { profilesBaseDir?: string } = {},
+  options: { profilesBaseDir?: string; nodeExecutable?: string; isElectron?: boolean; platform?: NodeJS.Platform } = {},
 ): PreparedCustomizationProfile {
   if (server.customizationProfile === "none") {
     return { extraArgs: [], extraEnv: {} };
@@ -148,14 +148,26 @@ export function prepareCustomizationProfile(
     const safeId = server.id.replace(/[^a-zA-Z0-9._-]/g, "_");
     const baseDir = options.profilesBaseDir ?? resolveProfilesBaseDir();
     const profileDir = join(baseDir, safeId);
-    const agentDir = join(profileDir, "agents", MANAGED_AGY_AGENT_NAME);
+    const dotAgentsDir = join(profileDir, ".agents");
+    const agentDir = join(dotAgentsDir, "agents", MANAGED_AGY_AGENT_NAME);
     ensureSecureDir(agentDir, 0o700);
 
     const allowedLower = new Set(server.allowedNativeTools.map((t) => t.toLowerCase()));
     const deniedResiduals = AGY_RESIDUAL_DENY_TOOLS.filter((t) => !allowedLower.has(t));
 
-    const hookScriptPath = join(profileDir, "pre-tool-deny.mjs");
+    const hookScriptPath = join(dotAgentsDir, "pre-tool-deny.mjs");
     writeIfChanged(hookScriptPath, buildAgyPreToolDenyScript(), 0o700);
+
+    const platform = options.platform ?? process.platform;
+    const nodeExec = options.nodeExecutable ?? process.execPath;
+    const isElectron =
+      options.isElectron ?? Boolean((process.versions as Record<string, string | undefined>).electron);
+    const baseNodeCmd = `${quoteCommandArg(nodeExec, platform)} ${quoteCommandArg(hookScriptPath, platform)}`;
+    const hookCommand = isElectron
+      ? platform === "win32"
+        ? `set ELECTRON_RUN_AS_NODE=1&& ${baseNodeCmd}`
+        : `ELECTRON_RUN_AS_NODE=1 ${baseNodeCmd}`
+      : baseNodeCmd;
 
     const hooksDoc = {
       hooks: {
@@ -167,7 +179,7 @@ export function prepareCustomizationProfile(
                   hooks: [
                     {
                       type: "command",
-                      command: `${quoteCommandArg(process.execPath)} ${quoteCommandArg(hookScriptPath)}`,
+                      command: hookCommand,
                       timeout: MANAGED_AGY_HOOK_TIMEOUT_SEC,
                     },
                   ],
@@ -176,7 +188,7 @@ export function prepareCustomizationProfile(
             : [],
       },
     };
-    writeIfChanged(join(profileDir, "hooks.json"), JSON.stringify(hooksDoc, null, 2) + "\n", 0o600);
+    writeIfChanged(join(dotAgentsDir, "hooks.json"), JSON.stringify(hooksDoc, null, 2) + "\n", 0o600);
     writeIfChanged(join(agentDir, "agent.md"), buildAgyAgentMarkdown(server.allowedNativeTools), 0o600);
 
     const alreadyHasAgent = server.args.some((a) => a === "--agent" || a.startsWith("--agent="));

@@ -6,8 +6,11 @@ const CAP_HTTP = process.env.MOCK_ACP_CAP_HTTP !== "0";
 const CAP_RESUME = process.env.MOCK_ACP_RESUME !== "0";
 const CAP_LOAD =
   process.env.MOCK_ACP_LOAD !== undefined ? process.env.MOCK_ACP_LOAD !== "0" : CAP_RESUME;
+const CAP_FORK = process.env.MOCK_ACP_FORK !== "0";
 const CAP_PROMPT_IMAGE = process.env.MOCK_ACP_PROMPT_IMAGE !== "0";
 const REJECT_RESUME = process.env.MOCK_ACP_REJECT_RESUME === "1";
+const REJECT_FORK = process.env.MOCK_ACP_REJECT_FORK === "1";
+const NEW_SESSION_RATE_LIMIT = process.env.MOCK_ACP_NEW_SESSION_RATE_LIMIT === "1";
 const DEFAULT_DELAY_MS = Math.max(0, Number(process.env.MOCK_ACP_DELAY_MS ?? "0") || 0);
 const INIT_DELAY_MS = Math.max(0, Number(process.env.MOCK_ACP_INIT_DELAY_MS ?? "0") || 0);
 const PROBE_LOG_PATH = process.env.MOCK_ACP_PROBE_LOG;
@@ -409,10 +412,82 @@ async function handlePrompt(id, params) {
       sendResult(id, { stopReason: "cancelled" });
       return;
     }
+    if (promptText.includes("TRIGGER_RATE_LIMIT_ISO")) {
+      sendError(id, -32000, "HTTP 429 RESOURCE_EXHAUSTED: quota exceeded with Bearer secret_token_1234567890", {
+        status: 429,
+        resetsAt: "2026-12-26T18:30:00Z",
+      });
+      return;
+    }
+    if (promptText.includes("TRIGGER_RATE_LIMIT_RETRY_AFTER")) {
+      sendError(id, 429, "Too many requests, try again in 2m", {
+        retry_after: 120,
+      });
+      return;
+    }
+    if (promptText.includes("TRIGGER_RATE_LIMIT_NO_TIME")) {
+      sendError(id, -32000, "Usage limit reached for current plan");
+      return;
+    }
 
     const mcpDirective = parseMcpDirective(promptText);
     if (mcpDirective && session.mcpServers.length > 0) {
       const server = session.mcpServers[0];
+      // Simulate codex-acp two-step MCP permission flow: emit `tool_call` update with server/title,
+      // then send a minimal `session/request_permission` stub containing ONLY toolCallId/kind/status.
+      if (promptText.includes("MINIMAL_MCP_PERM")) {
+        const tcId = `mcp-exec-${Date.now()}`;
+        sendNotification("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: tcId,
+            kind: "execute",
+            title: `${server.name}: ${mcpDirective.toolName ?? "tool"}`,
+            status: "in_progress",
+            rawInput: { server: server.name, tool: mcpDirective.toolName ?? "tool", arguments: mcpDirective.args },
+            _meta: { is_mcp_tool_call: true },
+          },
+        });
+        const perm = await sendRequestToClient("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: tcId, kind: "execute", status: "pending" },
+          options: [
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "cancel", name: "Cancel", kind: "reject_once" },
+          ],
+        });
+        const outcome = perm?.outcome;
+        if (outcome?.outcome !== "selected" || outcome.optionId !== "allow_once") {
+          sendError(id, -32000, "Bridged MCP tool permission was unexpectedly rejected");
+          return;
+        }
+      }
+      // Simulate agy call_mcp_tool permission payload with PascalCase ServerName/ToolName.
+      if (promptText.includes("AGY_MCP_PERM")) {
+        const tcId = `agy-mcp-${Date.now()}`;
+        const perm = await sendRequestToClient("session/request_permission", {
+          sessionId,
+          toolCall: {
+            toolCallId: tcId,
+            name: "call_mcp_tool",
+            title: `MCP Tool ${mcpDirective.toolName ?? "tool"}`,
+            kind: "execute",
+            status: "pending",
+            args: { ServerName: server.name, ToolName: mcpDirective.toolName ?? "tool", Arguments: mcpDirective.args },
+            rawInput: { ServerName: server.name, ToolName: mcpDirective.toolName ?? "tool", Arguments: mcpDirective.args },
+          },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        const outcome = perm?.outcome;
+        if (outcome?.outcome !== "selected" || outcome.optionId !== "allow") {
+          sendError(id, -32000, "Agy bridged MCP tool permission was unexpectedly rejected");
+          return;
+        }
+      }
       const mcpRes =
         server.type === "http"
           ? await callMcpOverHttp(server, mcpDirective.toolName, mcpDirective.args)
@@ -424,6 +499,9 @@ async function handlePrompt(id, params) {
     }
     if (session.resumedFrom) {
       parts.push(`resumed=${session.resumedFrom}`);
+    }
+    if (session.forkedFrom) {
+      parts.push(`forked=${session.forkedFrom}`);
     }
 
     if (promptState.cancelled) {
@@ -483,7 +561,10 @@ async function handleRequest(msg) {
         agentInfo: { name: "mock-acp-server", version: "1.0.0" },
         agentCapabilities: {
           loadSession: CAP_LOAD,
-          sessionCapabilities: CAP_RESUME ? { resume: {} } : {},
+          sessionCapabilities: {
+            ...(CAP_RESUME ? { resume: {} } : {}),
+            ...(CAP_FORK ? { fork: {} } : {}),
+          },
           mcpCapabilities: { http: CAP_HTTP, sse: false },
           promptCapabilities: { image: CAP_PROMPT_IMAGE },
         },
@@ -491,6 +572,12 @@ async function handleRequest(msg) {
       return;
     }
     case "session/new": {
+      if (NEW_SESSION_RATE_LIMIT) {
+        sendError(id, 429, "Rate limit exceeded during session/new (api_key=sk-secret1234567890abcd)", {
+          retryAfter: 90,
+        });
+        return;
+      }
       const sessionId = `mock-sess-${++nextSessionSeq}`;
       const session = {
         sessionId,
@@ -557,6 +644,30 @@ async function handleRequest(msg) {
         if (Array.isArray(params?.mcpServers)) session.mcpServers = params.mcpServers;
       }
       sendResult(id, buildSessionPayload(session));
+      return;
+    }
+    case "session/fork": {
+      if (!CAP_FORK || REJECT_FORK) {
+        sendError(id, -32002, "session/fork rejected or parent session unavailable");
+        return;
+      }
+      const parentId = typeof params?.sessionId === "string" ? params.sessionId : "";
+      if (!parentId) {
+        sendError(id, -32602, "sessionId is required for session/fork");
+        return;
+      }
+      const parent = sessions.get(parentId);
+      const childId = `mock-fork-${++nextSessionSeq}`;
+      const childSession = {
+        sessionId: childId,
+        cwd: typeof params?.cwd === "string" ? params.cwd : parent?.cwd ?? process.cwd(),
+        mcpServers: Array.isArray(params?.mcpServers) ? params.mcpServers : [],
+        model: parent?.model ?? "mock-pro",
+        thoughtLevel: parent?.thoughtLevel ?? "medium",
+        forkedFrom: parentId,
+      };
+      sessions.set(childId, childSession);
+      sendResult(id, buildSessionPayload(childSession));
       return;
     }
     case "session/set_config_option": {
