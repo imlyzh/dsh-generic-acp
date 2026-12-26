@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "my-agent",
+      "label": "My ACP Agent",
+      "command": "my-agent-acp",
+      "args": [],
+      "env": {},
+      "multiplex": "per-session",
+      "mcpTransport": "auto",
+      "defaultContextWindow": 200000,
+      "exposeAsLlm": true,
+      "exposeAsNativeSubagent": false,
+      "nativePermission": "reject",
+      "hiddenModels": [],
+      "customizationProfile": "none",
+      "includeToolSignatures": true,
+      "allowedNativeTools": [],
+      "nativeRefusalLimit": 3,
+      "scrubHostSecrets": true,
+      "enabled": true
+    },
+    {
+      "id": "shared-agent",
+      "label": "Shared Multiplexed ACP Agent",
+      "command": "shared-agent",
+      "args": ["acp"],
+      "env": {},
+      "multiplex": "shared",
+      "mcpTransport": "stdio-bridge",
+      "defaultContextWindow": 400000,
+      "exposeAsLlm": true,
+      "exposeAsNativeSubagent": false,
+      "nativePermission": "reject",
+      "hiddenModels": [],
+      "customizationProfile": "none",
+      "includeToolSignatures": true,
+      "allowedNativeTools": [],
+      "nativeRefusalLimit": 3,
+      "scrubHostSecrets": true,
+      "enabled": false
+    }
+  ]
+}

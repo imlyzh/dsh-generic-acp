@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "通用 ACP 桥接",
+    "description": "配置驱动的 DeepSeek Harness 通用 ACP v1 插件：接入任意外部 ACP Agent，支持纯基础模型列表、独立思考强度调节、Agent 与模型实时过滤、主/从全对称路由及可选原生一次性子代理旁路。",
+    "detail": "docs/DETAIL.md"
+  }
+}
