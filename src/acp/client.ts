@@ -80,6 +80,7 @@ export interface AcpPromptResult {
     outputTokens?: number;
     totalTokens?: number;
     cachedReadTokens?: number;
+    cachedWriteTokens?: number;
     thoughtTokens?: number;
   };
   raw: Record<string, unknown>;
@@ -330,6 +331,10 @@ function parsePromptUsage(raw: Record<string, unknown>): AcpPromptResult["usage"
     asOptionalNumber(candidate.cachedReadTokens) ??
     asOptionalNumber(candidate.cached_read_tokens) ??
     asOptionalNumber(candidate.cacheReadTokens);
+  const cachedWriteTokens =
+    asOptionalNumber(candidate.cachedWriteTokens) ??
+    asOptionalNumber(candidate.cached_write_tokens) ??
+    asOptionalNumber(candidate.cacheWriteTokens);
   const thoughtTokens =
     asOptionalNumber(candidate.thoughtTokens) ??
     asOptionalNumber(candidate.thought_tokens) ??
@@ -340,6 +345,7 @@ function parsePromptUsage(raw: Record<string, unknown>): AcpPromptResult["usage"
     outputTokens === undefined &&
     totalTokens === undefined &&
     cachedReadTokens === undefined &&
+    cachedWriteTokens === undefined &&
     thoughtTokens === undefined
   ) {
     return undefined;
@@ -350,6 +356,7 @@ function parsePromptUsage(raw: Record<string, unknown>): AcpPromptResult["usage"
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
     ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
   };
 }

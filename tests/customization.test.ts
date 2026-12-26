@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { AcpProcessPool } from "../src/acp/process-pool.js";
 import {
+  buildIsolatedAgySettingsText,
   MANAGED_AGY_AGENT_NAME,
+  MANAGED_AGY_CLI_DIR_PREFIX,
   prepareCustomizationProfile,
   scrubHostEnvironment,
 } from "../src/acp/profiles.js";
@@ -74,6 +76,20 @@ describe("Customization profiles, secret scrubbing, and prompt policies (v0.3.0)
   it("prepareCustomizationProfile generates agy-minimal managed agent + working PreToolUse deny hook", async () => {
     const baseDir = await mkdtemp(join(tmpdir(), "dsh-gacp-prof-"));
     tempDirs.push(baseDir);
+    const fakeHome = await mkdtemp(join(tmpdir(), "dsh-gacp-home-"));
+    tempDirs.push(fakeHome);
+    const appDataDir = join(fakeHome, ".gemini", "antigravity-cli");
+    mkdirSync(appDataDir, { recursive: true });
+    writeFileSync(
+      join(appDataDir, "settings.json"),
+      JSON.stringify({
+        permissions: { allow: ["mcp(dsh-tools/run_code)"], deny: ["bash"] },
+        toolPermission: "always-proceed",
+        trustedWorkspaces: ["/tmp/work"],
+        customModels: [{ id: "m1" }],
+      }),
+      "utf8",
+    );
 
     const server = normalizeServerConfig({
       id: "agy-test",
@@ -84,9 +100,24 @@ describe("Customization profiles, secret scrubbing, and prompt policies (v0.3.0)
       allowedNativeTools: ["generate_image"],
     });
 
-    const prepared = prepareCustomizationProfile(server, { profilesBaseDir: baseDir });
+    const prepared = prepareCustomizationProfile(server, { profilesBaseDir: baseDir, homeDir: fakeHome });
     expect(prepared.profileDir).toBe(join(baseDir, "agy-test"));
-    expect(prepared.extraArgs).toEqual(["--add-dir", join(baseDir, "agy-test"), "--agent", MANAGED_AGY_AGENT_NAME]);
+    const expectedCliDir = `${MANAGED_AGY_CLI_DIR_PREFIX}-agy-test`;
+    expect(prepared.extraArgs).toEqual([
+      "--include-default-customizations=false",
+      "--add-dir",
+      join(baseDir, "agy-test"),
+      "--agent",
+      MANAGED_AGY_AGENT_NAME,
+      "--cli_dir_name",
+      expectedCliDir,
+    ]);
+    expect(prepared.isolatedSettingsPath).toBe(join(appDataDir, expectedCliDir, "settings.json"));
+    const isolatedSettings = JSON.parse(readFileSync(prepared.isolatedSettingsPath!, "utf8")) as Record<string, unknown>;
+    expect(isolatedSettings.permissions).toBeUndefined();
+    expect(isolatedSettings.toolPermission).toBeUndefined();
+    expect(isolatedSettings.trustedWorkspaces).toEqual(["/tmp/work"]);
+    expect(isolatedSettings.customModels).toEqual([{ id: "m1" }]);
     expect(prepared.extraEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("100%");
 
     const agentMd = readFileSync(join(baseDir, "agy-test", ".agents", "agents", MANAGED_AGY_AGENT_NAME, "agent.md"), "utf8");
@@ -108,16 +139,22 @@ describe("Customization profiles, secret scrubbing, and prompt policies (v0.3.0)
     const out = execFileSync(process.execPath, [hookScript], { encoding: "utf8" });
     expect(JSON.parse(out)).toMatchObject({ decision: "deny" });
 
-    // Does not append --agent when user already supplied --agent
+    // Respects explicit user flags without duplicating them
     const withExplicitAgent = normalizeServerConfig({
       id: "agy-custom",
       label: "AGY Custom",
       command: "agy",
-      args: ["acp", "--agent", "mine"],
+      args: ["acp", "--agent", "mine", "--include-default-customizations=true", "--cli_dir_name", "user-dir"],
       customizationProfile: "agy-minimal",
     });
-    const prepared2 = prepareCustomizationProfile(withExplicitAgent, { profilesBaseDir: baseDir });
+    const prepared2 = prepareCustomizationProfile(withExplicitAgent, { profilesBaseDir: baseDir, homeDir: fakeHome });
     expect(prepared2.extraArgs).toEqual([]);
+    expect(prepared2.isolatedSettingsPath).toBeUndefined();
+
+    // Fail-closed isolated settings helper on missing/corrupt source JSON and UTF-8 BOM handling
+    expect(JSON.parse(buildIsolatedAgySettingsText(undefined))).toEqual({});
+    expect(JSON.parse(buildIsolatedAgySettingsText("{not-json"))).toEqual({});
+    expect(JSON.parse(buildIsolatedAgySettingsText("\uFEFF{\"permissions\":{},\"auth\":\"ok\"}"))).toEqual({ auth: "ok" });
   });
 
   it("prepareCustomizationProfile configures codex-isolated env and preferredMode without overriding server.env", () => {

@@ -582,6 +582,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
     }]);
     const prof = prepareCustomizationProfile(agyServer!, {
       profilesBaseDir: dir,
+      homeDir: dir,
       nodeExecutable: "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
       isElectron: true,
       platform: "darwin",

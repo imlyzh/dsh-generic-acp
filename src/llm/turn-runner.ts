@@ -2,6 +2,7 @@ import type { AcpProcessClient, AcpPromptResult } from "../acp/client.js";
 import type { BridgeOwnerHandle, ParkedToolCall } from "../bridge/mcp-server.js";
 import type { AcpPromptBlock, FinishReason, McpToolContentBlock, StreamChunk, TokenUsage } from "../dsh-contracts.js";
 import { formatAcpError } from "./error-format.js";
+import { TurnUsageTracker } from "./usage-accounting.js";
 
 interface AsyncQueueItem {
   chunk?: StreamChunk;
@@ -20,21 +21,6 @@ function extractChunkText(update: Record<string, unknown>): string {
   return "";
 }
 
-function mapUsage(result: AcpPromptResult): TokenUsage | undefined {
-  const u = result.usage;
-  if (!u) return undefined;
-  const inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : 0;
-  const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : 0;
-  if (inputTokens === 0 && outputTokens === 0 && !u.totalTokens) return undefined;
-  return {
-    inputTokens,
-    outputTokens,
-    totalTokens: u.totalTokens,
-    cacheReadTokens: u.cachedReadTokens,
-    reasoningTokens: u.thoughtTokens,
-  };
-}
-
 export interface PromptTurnOptions {
   readonly client: AcpProcessClient;
   readonly sessionId: string;
@@ -44,6 +30,7 @@ export interface PromptTurnOptions {
   readonly parkSettleMs?: number;
   readonly allowedNativeTools?: readonly string[];
   readonly nativeRefusalLimit?: number;
+  readonly initialContextTokens?: number;
 }
 
 function extractToolIdentifiers(toolCall?: Record<string, unknown>): string[] {
@@ -155,6 +142,7 @@ export class AcpPromptTurn {
   #nativeRefusals = 0;
   readonly #refusedNativeNames: string[] = [];
   readonly #knownToolCalls = new Map<string, Record<string, unknown>>();
+  readonly #usageTracker: TurnUsageTracker;
 
   #queue: AsyncQueueItem[] = [];
   #waiters: Array<() => void> = [];
@@ -182,6 +170,7 @@ export class AcpPromptTurn {
       (options.allowedNativeTools ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
     );
     this.#nativeRefusalLimit = options.nativeRefusalLimit ?? 3;
+    this.#usageTracker = new TurnUsageTracker(options.initialContextTokens ?? 0);
   }
 
   get nativeRefusalCount(): number {
@@ -285,6 +274,10 @@ export class AcpPromptTurn {
       });
     }
 
+    const stepUsage = this.#usageTracker.emitIntermediateStep();
+    if (stepUsage) {
+      this.#push({ chunk: { type: "usage", usage: stepUsage } });
+    }
     this.#push({ chunk: { type: "finish", reason: { kind: "tool-calls" } } });
     this.#push({ stepDone: true });
   }
@@ -292,7 +285,9 @@ export class AcpPromptTurn {
   #handleSessionUpdate(update: Record<string, unknown>): void {
     if (this.#terminated) return;
     const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
-    if (kind === "agent_thought_chunk") {
+    if (kind === "usage_update") {
+      this.#usageTracker.noteObservedUsed(update.used);
+    } else if (kind === "agent_thought_chunk") {
       this.#appendDelta("reasoning", extractChunkText(update));
     } else if (kind === "agent_message_chunk") {
       this.#appendDelta("text", extractChunkText(update));
@@ -408,7 +403,7 @@ export class AcpPromptTurn {
 
     this.#promptPromise.then(
       (result) => {
-        const usage = mapUsage(result);
+        const usage = this.#usageTracker.reconcileFinalStep(result.usage);
         const stop = result.stopReason;
         if (stop === "cancelled") {
           this.#finishTurn(

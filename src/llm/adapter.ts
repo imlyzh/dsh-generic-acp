@@ -36,6 +36,7 @@ import {
 import { formatAcpError } from "./error-format.js";
 import type { AcpSessionStore } from "./session-store.js";
 import { AcpPromptTurn } from "./turn-runner.js";
+import { totalPromptTokensOf } from "./usage-accounting.js";
 
 interface ActiveSessionState {
   readonly serverId: string;
@@ -361,6 +362,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         cancelGraceMs: server.cancelGraceMs,
         allowedNativeTools: server.allowedNativeTools,
         nativeRefusalLimit: server.nativeRefusalLimit,
+        initialContextTokens: state.lastInputTokens ?? 0,
       });
       state.activeTurn = turn;
       yield* this.#observeTurnStream(
@@ -401,7 +403,7 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         }
       }
       if (chunk.type === "usage") {
-        const currentInput = chunk.usage.inputTokens;
+        const currentInput = totalPromptTokensOf(chunk.usage);
         if (
           wasWarmReuse &&
           detectUpstreamCompactionCliff(state.lastInputTokens, currentInput, {

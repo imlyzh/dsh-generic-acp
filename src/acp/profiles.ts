@@ -1,11 +1,15 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { ensureSecureDir, quoteCommandArg, writeFileAtomic } from "../config/fs-utils.js";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { NormalizedAcpServerConfig } from "../config/schema.js";
 
 export const MANAGED_AGY_AGENT_NAME = "dsh-bridge";
 export const MANAGED_AGY_HOOK_TIMEOUT_SEC = 15;
+export const MANAGED_AGY_CLI_DIR_PREFIX = "dsh-generic-acp";
+export const AGY_APP_DATA_DIR_NAME = "antigravity-cli";
+export const AGY_STRIPPED_SETTINGS_KEYS = ["permissions", "toolPermission"] as const;
+const MAX_AGY_SOURCE_SETTINGS_BYTES = 1_048_576;
 
 const AGY_RESIDUAL_DENY_TOOLS = [
   "read_file",
@@ -78,8 +82,90 @@ export interface PreparedCustomizationProfile {
   readonly extraArgs: string[];
   readonly extraEnv: Record<string, string>;
   readonly profileDir?: string;
+  /** Path to the isolated CLI `settings.json` materialized for `--cli_dir_name` when active. */
+  readonly isolatedSettingsPath?: string;
   /** Optional preferred session mode value (e.g. `read-only` for `codex-isolated`) if advertised by server. */
   readonly preferredMode?: string;
+}
+
+function hasCliFlag(args: readonly string[], names: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (names.some((name) => arg === name || arg.startsWith(`${name}=`))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafePathSegment(segment: string): boolean {
+  return Boolean(segment) && segment !== "." && !segment.includes("..") && !/[/\\\0]/.test(segment);
+}
+
+function readAgyDirOverrides(args: readonly string[]): {
+  geminiDir?: string;
+  appDataDir?: string;
+  cliDirName?: string;
+} {
+  const out: { geminiDir?: string; appDataDir?: string; cliDirName?: string } = {};
+  const defs: Array<{ key: keyof typeof out; names: readonly string[] }> = [
+    { key: "geminiDir", names: ["--gemini-dir", "--gemini_dir"] },
+    { key: "appDataDir", names: ["--app-data-dir", "--app_data_dir"] },
+    { key: "cliDirName", names: ["--cli_dir_name", "--cli-dir-name"] },
+  ];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) continue;
+    if (arg === "--") break;
+    let consumedNext = false;
+    for (const def of defs) {
+      for (const name of def.names) {
+        if (arg === name) {
+          const next = args[i + 1]?.trim();
+          if (next && !next.startsWith("-")) {
+            out[def.key] = next;
+            consumedNext = true;
+          }
+        } else if (arg.startsWith(`${name}=`)) {
+          const val = arg.slice(name.length + 1).trim();
+          if (val) out[def.key] = val;
+        }
+      }
+    }
+    if (consumedNext) i += 1;
+  }
+  return out;
+}
+
+/** Build sanitized isolated CLI settings JSON text (fail-closed to `{}` on unreadable/invalid source). */
+export function buildIsolatedAgySettingsText(sourceText?: string): string {
+  if (sourceText === undefined) return "{}\n";
+  const normalized = sourceText.charCodeAt(0) === 0xfeff ? sourceText.slice(1) : sourceText;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(normalized);
+  } catch {
+    return "{}\n";
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return "{}\n";
+  }
+  const copy: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
+  for (const key of AGY_STRIPPED_SETTINGS_KEYS) {
+    delete copy[key];
+  }
+  return JSON.stringify(copy, null, 2) + "\n";
+}
+
+function readBoundedSettingsFile(filePath: string): string | undefined {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > MAX_AGY_SOURCE_SETTINGS_BYTES) return undefined;
+    const text = readFileSync(filePath, "utf8");
+    return Buffer.byteLength(text, "utf8") <= MAX_AGY_SOURCE_SETTINGS_BYTES ? text : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function resolveProfilesBaseDir(): string {
@@ -125,7 +211,13 @@ function buildAgyPreToolDenyScript(): string {
  */
 export function prepareCustomizationProfile(
   server: NormalizedAcpServerConfig,
-  options: { profilesBaseDir?: string; nodeExecutable?: string; isElectron?: boolean; platform?: NodeJS.Platform } = {},
+  options: {
+    profilesBaseDir?: string;
+    homeDir?: string;
+    nodeExecutable?: string;
+    isElectron?: boolean;
+    platform?: NodeJS.Platform;
+  } = {},
 ): PreparedCustomizationProfile {
   if (server.customizationProfile === "none") {
     return { extraArgs: [], extraEnv: {} };
@@ -191,14 +283,47 @@ export function prepareCustomizationProfile(
     writeIfChanged(join(dotAgentsDir, "hooks.json"), JSON.stringify(hooksDoc, null, 2) + "\n", 0o600);
     writeIfChanged(join(agentDir, "agent.md"), buildAgyAgentMarkdown(server.allowedNativeTools), 0o600);
 
-    const alreadyHasAgent = server.args.some((a) => a === "--agent" || a.startsWith("--agent="));
-    const extraArgs = alreadyHasAgent ? [] : ["--add-dir", profileDir, "--agent", MANAGED_AGY_AGENT_NAME];
+    const extraArgs: string[] = [];
+    if (!hasCliFlag(server.args, ["--include-default-customizations", "--include_default_customizations"])) {
+      extraArgs.push("--include-default-customizations=false");
+    }
+    if (!hasCliFlag(server.args, ["--agent"])) {
+      extraArgs.push("--add-dir", profileDir, "--agent", MANAGED_AGY_AGENT_NAME);
+    }
+
+    let isolatedSettingsPath: string | undefined;
+    if (!hasCliFlag(server.args, ["--cli_dir_name", "--cli-dir-name"])) {
+      const overrides = readAgyDirOverrides(server.args);
+      const safeCliSegment = server.id.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^[._-]+/, "") || "agent";
+      const managedCliDirName = `${MANAGED_AGY_CLI_DIR_PREFIX}-${safeCliSegment}`;
+      const effectiveHome =
+        options.homeDir ??
+        (platform === "win32" ? server.env.USERPROFILE || server.env.HOME : server.env.HOME) ??
+        homedir();
+      const geminiDir = overrides.geminiDir
+        ? isAbsolute(overrides.geminiDir)
+          ? overrides.geminiDir
+          : join(effectiveHome, overrides.geminiDir)
+        : join(effectiveHome, ".gemini");
+      const appDataDirName =
+        overrides.appDataDir && isSafePathSegment(overrides.appDataDir)
+          ? overrides.appDataDir
+          : AGY_APP_DATA_DIR_NAME;
+      const appDataDir = join(geminiDir, appDataDirName);
+      const targetDir = join(appDataDir, managedCliDirName);
+      ensureSecureDir(targetDir, 0o700);
+      const sourceSettings = readBoundedSettingsFile(join(appDataDir, "settings.json"));
+      isolatedSettingsPath = join(targetDir, "settings.json");
+      writeIfChanged(isolatedSettingsPath, buildIsolatedAgySettingsText(sourceSettings), 0o600);
+      extraArgs.push("--cli_dir_name", managedCliDirName);
+    }
+
     const extraEnv: Record<string, string> = {};
     if (server.env.AGY_CLI_AUTO_COMPACT_OVERRIDE === undefined) {
       extraEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE = "100%";
     }
 
-    return { extraArgs, extraEnv, profileDir };
+    return { extraArgs, extraEnv, profileDir, isolatedSettingsPath };
   }
 
   return { extraArgs: [], extraEnv: {} };
