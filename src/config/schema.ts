@@ -61,6 +61,8 @@ export interface AcpServerConfig {
   scrubHostSecrets?: boolean;
   /** Optional: sanitize MCP tool JSON Schemas (inline $ref, strip decorative keys, RE2-safe patterns). Default false. */
   sanitizeToolSchemas?: boolean;
+  /** Enable path-guarded native image generation only under `agy-minimal`. Default false. */
+  enableNativeImageGeneration?: boolean;
   /** Optional: persist ACP session mappings to disk for cross-restart resume/load. Default false. */
   persistSessions?: boolean;
   /** Disable this entry without deleting it from config. */
@@ -103,6 +105,7 @@ export interface NormalizedAcpServerConfig extends AcpServerConfig {
   nativeRefusalLimit: number;
   scrubHostSecrets: boolean;
   sanitizeToolSchemas: boolean;
+  enableNativeImageGeneration: boolean;
   persistSessions: boolean;
 }
 
@@ -345,6 +348,11 @@ export function validateServerEntry(raw: unknown, index: number, issues: string[
     issues.push(`${prefix}.sanitizeToolSchemas must be a boolean`);
   }
 
+  const { enableNativeImageGeneration = false } = raw;
+  if (typeof enableNativeImageGeneration !== "boolean") {
+    issues.push(`${prefix}.enableNativeImageGeneration must be a boolean`);
+  }
+
   const persistSessions = raw.persistSessions ?? false;
   if (typeof persistSessions !== "boolean") {
     issues.push(`${prefix}.persistSessions must be a boolean`);
@@ -381,6 +389,7 @@ export function validateServerEntry(raw: unknown, index: number, issues: string[
     nativeRefusalLimit,
     scrubHostSecrets: scrubHostSecrets as boolean,
     sanitizeToolSchemas: sanitizeToolSchemas as boolean,
+    enableNativeImageGeneration: enableNativeImageGeneration as boolean,
     persistSessions: persistSessions as boolean,
     defaultContextWindow,
     promptTimeoutMs,
@@ -454,6 +463,7 @@ export const ServerConfigSchema: z<Partial<AcpServerConfig>> = z.object({
   nativeRefusalLimit: z.number().default(DEFAULT_NATIVE_REFUSAL_LIMIT),
   scrubHostSecrets: z.boolean().default(true),
   sanitizeToolSchemas: z.boolean().default(false),
+  enableNativeImageGeneration: z.boolean().default(false),
   persistSessions: z.boolean().default(false),
   defaultContextWindow: z.number(),
   promptTimeoutMs: z.number().default(DEFAULT_PROMPT_TIMEOUT_MS),

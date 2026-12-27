@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import type { AcpMcpServerSpec, AcpProcessClient } from "../acp/client.js";
 import { AcpProcessPool, type PooledClientLease } from "../acp/process-pool.js";
+import { resolveAgyBrainRoots } from "../acp/media-path-guard.js";
 import { prepareCustomizationProfile } from "../acp/profiles.js";
 import { PerSessionMcpBridge, type BridgeOwnerHandle } from "../bridge/mcp-server.js";
 import { AcpCatalogService, type DiscoveredAcpModel } from "../catalog/catalog.js";
@@ -33,7 +34,7 @@ import {
   type SessionPrefixSnapshot,
   type UpstreamCompactionAlert,
 } from "./session-reuse.js";
-import { formatAcpError } from "./error-format.js";
+import { formatAcpError, isTransientAcpError } from "./error-format.js";
 import type { AcpSessionStore } from "./session-store.js";
 import { AcpPromptTurn } from "./turn-runner.js";
 import { totalPromptTokensOf } from "./usage-accounting.js";
@@ -52,6 +53,8 @@ interface ActiveSessionState {
   lastInputTokens?: number;
   currentModel?: string;
   currentEffort?: string;
+  hasReturnedToolImage?: boolean;
+  hasGeneratedImage?: boolean;
   updatedAt: number;
   tailPromise: Promise<void>;
 }
@@ -346,6 +349,10 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
               includeToolSignatures: server.includeToolSignatures,
               policyPrompt: server.policyPrompt,
               allowedNativeTools: server.allowedNativeTools,
+              allowOffloadedMediaRead: server.customizationProfile === "agy-minimal",
+              enableNativeImageGeneration:
+                server.customizationProfile === "agy-minimal" && server.enableNativeImageGeneration,
+              routedToolNames: state.bridgeOwner.routedToolNames(),
               ...effectiveImageOpts,
             });
       state.prefixSnapshot = capturePrefixSnapshot(options.messages);
@@ -363,6 +370,14 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         allowedNativeTools: server.allowedNativeTools,
         nativeRefusalLimit: server.nativeRefusalLimit,
         initialContextTokens: state.lastInputTokens ?? 0,
+        enableOffloadedMediaRead: server.customizationProfile === "agy-minimal",
+        enableNativeImageGeneration:
+          server.customizationProfile === "agy-minimal" && server.enableNativeImageGeneration,
+        allowedBrainRoots:
+          server.customizationProfile === "agy-minimal" ? resolveAgyBrainRoots(server) : [],
+        cwd: state.cwd,
+        initialHasReturnedToolImage: state.hasReturnedToolImage,
+        initialHasGeneratedImage: state.hasGeneratedImage,
       });
       state.activeTurn = turn;
       yield* this.#observeTurnStream(
@@ -373,6 +388,8 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         isEphemeral,
         turn.start(promptBlocks, options.signal),
       );
+      state.hasReturnedToolImage = Boolean(state.hasReturnedToolImage || turn.hasReturnedToolImage);
+      state.hasGeneratedImage = Boolean(state.hasGeneratedImage || turn.hasGeneratedImage);
       if (turn.terminated) {
         state.activeTurn = undefined;
       }
@@ -500,6 +517,8 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       serverName: `dsh-tools-${randomUUID().replace(/-/g, "").slice(0, 8)}`,
       tools: options.tools ?? [],
       sanitizeSchemas: server.sanitizeToolSchemas,
+      enableToolRouter: server.customizationProfile === "agy-minimal",
+      eagerAlwaysLoad: server.customizationProfile === "agy-minimal",
     });
 
     // Every session runs in its own isolated subprocess, so bridge secrets always ride strictly
@@ -517,6 +536,11 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
       bridgeOwner.dispose();
       throw this.#formatSessionFailure(err, options.signal);
     }
+    const cleanupFailedSession = async (): Promise<void> => {
+      bridgeOwner.dispose();
+      await lease.release().catch(() => {});
+      await this.#pool.releaseSession(server.id, sessionKey).catch(() => {});
+    };
     this.#catalog.recordCapabilities(server.id, lease.client.capabilities);
 
     const mcpSpec = this.#selectMcpSpec(server, lease.client, bridgeOwner);
@@ -543,6 +567,10 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         );
         resumed = true;
       } catch (err) {
+        if (isTransientAcpError(err)) {
+          await cleanupFailedSession();
+          throw this.#formatSessionFailure(err, options.signal);
+        }
         this.#logger?.info?.(
           `generic-acp(${server.id}): session/resume failed for ${priorAcpSessionId}, falling back to fresh session: ${formatAcpError(err, { stage: "session" }).rawSummary}`,
         );
@@ -557,6 +585,10 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
         );
         resumed = true;
       } catch (err) {
+        if (isTransientAcpError(err)) {
+          await cleanupFailedSession();
+          throw this.#formatSessionFailure(err, options.signal);
+        }
         this.#logger?.info?.(
           `generic-acp(${server.id}): session/load failed for ${priorAcpSessionId}, falling back to fresh session: ${formatAcpError(err, { stage: "session" }).rawSummary}`,
         );
@@ -606,40 +638,44 @@ export class GenericAcpLlmAdapter extends LlmAdapter {
           { signal: options.signal },
         );
       } catch (err) {
-        bridgeOwner.dispose();
-        await lease.release().catch(() => {});
+        await cleanupFailedSession();
         throw this.#formatSessionFailure(err, options.signal);
       }
     }
 
-    const changed = this.#catalog.learnFromSession(server, created);
-    if (changed) {
-      this.#onModelsUpdated?.(server.providerId);
-    }
+    try {
+      const changed = this.#catalog.learnFromSession(server, created);
+      if (changed) {
+        this.#onModelsUpdated?.(server.providerId);
+      }
 
-    // Apply optional customization profile preferred mode (e.g. `read-only` for `codex-isolated`) if advertised.
-    const preparedProfile = prepareCustomizationProfile(server);
-    if (preparedProfile.preferredMode) {
-      const modeOpt = created.configOptions.find(
-        (opt) => opt.id === "mode" || opt.category === "mode",
-      );
-      const hasTarget = modeOpt?.options?.some((o) => o.value === preparedProfile.preferredMode);
-      if (modeOpt && hasTarget && modeOpt.currentValue !== preparedProfile.preferredMode) {
-        try {
-          await lease.client.setConfigOption(
-            {
-              sessionId: created.sessionId,
-              configId: modeOpt.id,
-              value: preparedProfile.preferredMode,
-            },
-            { signal: options.signal },
-          );
-        } catch (err) {
-          this.#logger?.warn?.(
-            `generic-acp(${server.id}): set preferred mode "${preparedProfile.preferredMode}" failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
+      // Apply optional customization profile preferred mode (e.g. `read-only` for `codex-isolated`) if advertised.
+      const preparedProfile = prepareCustomizationProfile(server);
+      if (preparedProfile.preferredMode) {
+        const modeOpt = created.configOptions.find(
+          (opt) => opt.id === "mode" || opt.category === "mode",
+        );
+        const hasTarget = modeOpt?.options?.some((o) => o.value === preparedProfile.preferredMode);
+        if (modeOpt && hasTarget && modeOpt.currentValue !== preparedProfile.preferredMode) {
+          try {
+            await lease.client.setConfigOption(
+              {
+                sessionId: created.sessionId,
+                configId: modeOpt.id,
+                value: preparedProfile.preferredMode,
+              },
+              { signal: options.signal },
+            );
+          } catch (err) {
+            this.#logger?.warn?.(
+              `generic-acp(${server.id}): set preferred mode "${preparedProfile.preferredMode}" failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         }
       }
+    } catch (err) {
+      await cleanupFailedSession();
+      throw this.#formatSessionFailure(err, options.signal);
     }
 
     const state: ActiveSessionState = {

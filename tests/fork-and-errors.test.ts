@@ -316,7 +316,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
       new JsonRpcError(429, "Too Many Requests", { retry_after: 180 }),
       { nowMs, timeZone: tz },
     );
-    expect(secErr.code).toBe("ACP_RATE_LIMITED");
+    expect(secErr.code).toBe("QUOTA");
     expect(secErr.isRateLimit).toBe(true);
     expect(secErr.retryAfterMs).toBe(180_000);
     expect(secErr.message).toContain("2026-12-26 18:03");
@@ -327,7 +327,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
       new JsonRpcError(-32000, "RESOURCE_EXHAUSTED: daily quota exceeded", { resetsAt: "2026-12-26T12:15:00Z" }),
       { nowMs, timeZone: tz },
     );
-    expect(isoErr.code).toBe("ACP_RATE_LIMITED");
+    expect(isoErr.code).toBe("QUOTA");
     expect(isoErr.resetsAt).toBe("2026-12-26T12:15:00.000Z");
     expect(isoErr.retryAfterMs).toBe(2 * 3_600_000 + 15 * 60_000);
     expect(isoErr.message).toContain("2026-12-26 20:15");
@@ -339,7 +339,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
       new JsonRpcError(-32000, "Rate limit reached", { reset_at: epochSec }),
       { nowMs, timeZone: tz },
     );
-    expect(epochErr.code).toBe("ACP_RATE_LIMITED");
+    expect(epochErr.code).toBe("QUOTA");
     expect(epochErr.retryAfterMs).toBe(45 * 60_000);
     expect(epochErr.message).toContain("2026-12-26 18:45");
 
@@ -348,7 +348,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
       new Error("Usage limit reached. Please try again in 2h 15m."),
       { nowMs, timeZone: tz },
     );
-    expect(relCompound.code).toBe("ACP_RATE_LIMITED");
+    expect(relCompound.code).toBe("QUOTA");
     expect(relCompound.retryAfterMs).toBe(135 * 60_000);
     expect(relCompound.message).toContain("2026-12-26 20:15");
 
@@ -365,7 +365,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
       new Error("Insufficient credits: account quota exhausted"),
       { nowMs, timeZone: tz },
     );
-    expect(noTime.code).toBe("ACP_RATE_LIMITED");
+    expect(noTime.code).toBe("QUOTA");
     expect(noTime.retryAfterMs).toBeUndefined();
     expect(noTime.resetsAt).toBeUndefined();
     expect(noTime.message).toContain("上游未返回明确的重置时间");
@@ -436,7 +436,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
     const finish = rlChunks.find((c) => c.type === "finish") as Extract<StreamChunk, { type: "finish" }>;
     expect(finish.reason.kind).toBe("error");
     if (finish.reason.kind === "error") {
-      expect(finish.reason.failure.code).toBe("ACP_RATE_LIMITED");
+      expect(finish.reason.failure.code).toBe("QUOTA");
       expect(finish.reason.failure.message).toContain("预计重置时间");
       expect(finish.reason.failure.message).not.toContain("secret_token_1234567890");
     }
@@ -451,7 +451,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
     const finish2 = rlRetryChunks.find((c) => c.type === "finish") as Extract<StreamChunk, { type: "finish" }>;
     expect(finish2.reason.kind).toBe("error");
     if (finish2.reason.kind === "error") {
-      expect(finish2.reason.failure.code).toBe("ACP_RATE_LIMITED");
+      expect(finish2.reason.failure.code).toBe("QUOTA");
       expect(finish2.reason.failure.providerRetryAfterMs).toBe(120_000);
       expect(finish2.reason.failure.message).toContain("2 分钟");
     }
@@ -466,12 +466,12 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
     const finish3 = rlNoTimeChunks.find((c) => c.type === "finish") as Extract<StreamChunk, { type: "finish" }>;
     expect(finish3.reason.kind).toBe("error");
     if (finish3.reason.kind === "error") {
-      expect(finish3.reason.failure.code).toBe("ACP_RATE_LIMITED");
+      expect(finish3.reason.failure.code).toBe("QUOTA");
       expect(finish3.reason.failure.providerRetryAfterMs).toBeUndefined();
       expect(finish3.reason.failure.message).not.toContain("预计重置时间");
     }
 
-    // 4. session/new rate-limit -> throws LlmError with ACP_RATE_LIMITED, providerRetryAfterMs, and redacted key
+    // 4. session/new rate-limit -> throws LlmError with QUOTA, providerRetryAfterMs, and redacted key
     let caught: unknown;
     try {
       await collectStream(adapter.stream({
@@ -485,7 +485,7 @@ describe("v0.5.0: upstream rate-limit and quota error formatting", () => {
     }
     expect(caught).toBeDefined();
     const llmErr = caught as { code?: string; message?: string; failure?: { code?: string; providerRetryAfterMs?: number } };
-    expect(llmErr.code ?? llmErr.failure?.code).toBe("ACP_RATE_LIMITED");
+    expect(llmErr.code ?? llmErr.failure?.code).toBe("QUOTA");
     expect(llmErr.failure?.providerRetryAfterMs).toBe(90_000);
     expect(String(llmErr.message)).not.toContain("sk-secret1234567890abcd");
   });

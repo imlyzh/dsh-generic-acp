@@ -2,7 +2,10 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { McpToolContentBlock, ToolSchema } from "../dsh-contracts.js";
-import { sanitizeToolJsonSchema } from "./schema-sanitizer.js";
+import {
+  ROUTER_TOOL_NAME, planBridgeToolExposure, toMcpInputSchema, unwrapRoutedToolCall,
+  type BridgeToolExposurePlan,
+} from "./tool-router.js";
 
 export const MCP_BRIDGE_URL_ENV = "DSH_GENERIC_ACP_MCP_URL";
 export const MCP_BRIDGE_TOKEN_ENV = "DSH_GENERIC_ACP_MCP_TOKEN";
@@ -51,6 +54,8 @@ export interface BridgeOwnerHandle {
   readonly token: string;
   readonly url: string;
   readonly serverName: string;
+  readonly httpRequestCount: () => number;
+  readonly routedToolNames: () => readonly string[];
   updateTools(tools: readonly ToolSchema[]): boolean;
   getParkedCalls(): ParkedToolCall[];
   resolveParkedCall(callId: string, result: ParkedToolCallResult): boolean;
@@ -80,6 +85,9 @@ export interface CreateBridgeOwnerOptions {
   serverName?: string;
   tools?: readonly ToolSchema[];
   sanitizeSchemas?: boolean;
+  enableToolRouter?: boolean;
+  maxToolsPayloadBytes?: number;
+  eagerAlwaysLoad?: boolean;
 }
 
 type JsonRpcId = string | number | null;
@@ -102,6 +110,8 @@ interface InternalOwnerState {
   readonly url: string;
   readonly serverName: string;
   readonly sanitizeSchemas: boolean;
+  plan?: BridgeToolExposurePlan;
+  httpRequestCount: number;
   tools: ToolSchema[];
   toolsSignature: string;
   listChangedPending: boolean;
@@ -118,16 +128,6 @@ function computeToolsSignature(tools: readonly ToolSchema[]): string {
   return JSON.stringify(
     tools.map((tool) => [tool.name, tool.description, JSON.stringify(tool.parameters ?? {})]),
   );
-}
-
-function toMcpInputSchema(parameters: Record<string, unknown>, sanitize: boolean): Record<string, unknown> {
-  if (sanitize) {
-    return sanitizeToolJsonSchema(parameters);
-  }
-  if (typeof parameters.type === "string") {
-    return parameters;
-  }
-  return { type: "object", properties: {}, ...parameters };
 }
 
 function verifyBearerToken(authHeader: string | string[] | undefined, expectedToken: string): boolean {
@@ -354,6 +354,12 @@ export class PerSessionMcpBridge {
     const url = `http://127.0.0.1:${this._port}/mcp/${ownerId}`;
     const serverName = options?.serverName?.trim() || `dsh-tools-${ownerId.slice(0, 8)}`;
     const initialTools = options?.tools ? options.tools.map((t) => ({ ...t })) : [];
+    const routerOptions = options?.enableToolRouter ? {
+      serverName,
+      sanitizeSchemas: options.sanitizeSchemas,
+      maxPayloadBytes: options.maxToolsPayloadBytes,
+      eagerAlwaysLoad: options.eagerAlwaysLoad,
+    } : undefined;
 
     const state: InternalOwnerState = {
       ownerId,
@@ -362,6 +368,8 @@ export class PerSessionMcpBridge {
       serverName,
       sanitizeSchemas: options?.sanitizeSchemas === true,
       tools: initialTools,
+      plan: routerOptions && planBridgeToolExposure(initialTools, routerOptions),
+      httpRequestCount: 0,
       toolsSignature: computeToolsSignature(initialTools),
       listChangedPending: false,
       disposed: false,
@@ -383,6 +391,8 @@ export class PerSessionMcpBridge {
       token: state.token,
       url: state.url,
       serverName: state.serverName,
+      httpRequestCount: () => state.httpRequestCount,
+      routedToolNames: () => (state.plan ? [...state.plan.routedToolNames] : []),
 
       updateTools(tools: readonly ToolSchema[]): boolean {
         if (state.disposed) return false;
@@ -390,6 +400,7 @@ export class PerSessionMcpBridge {
         if (nextSignature === state.toolsSignature) {
           return false;
         }
+        if (routerOptions) state.plan = planBridgeToolExposure(tools, routerOptions);
         state.tools = tools.map((t) => ({ ...t }));
         state.toolsSignature = nextSignature;
         state.listChangedPending = true;
@@ -558,6 +569,7 @@ export class PerSessionMcpBridge {
       return;
     }
 
+    owner.httpRequestCount++;
     const method = (req.method ?? "GET").toUpperCase();
     if (method !== "POST") {
       writeJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
@@ -659,7 +671,7 @@ export class PerSessionMcpBridge {
           jsonrpc: "2.0",
           id: responseId,
           result: {
-            tools: owner.tools.map((tool) => ({
+            tools: owner.plan?.exposedTools ?? owner.tools.map((tool) => ({
               name: tool.name,
               description: tool.description,
               inputSchema: toMcpInputSchema(tool.parameters, owner.sanitizeSchemas),
@@ -699,26 +711,53 @@ export class PerSessionMcpBridge {
     res: ServerResponse,
     sessionHeaders: Record<string, string>,
   ): Promise<void> {
+    const clientAcceptsSse = acceptsEventStream(req.headers.accept);
+    const sendRpcResponse = (rpcResponse: Record<string, unknown>, extraHeaders?: Record<string, string>) => {
+      const headers = extraHeaders ? { ...sessionHeaders, ...extraHeaders } : sessionHeaders;
+      if (clientAcceptsSse && owner.listChangedPending) {
+        owner.listChangedPending = false;
+        writeSseMessages(
+          res,
+          [
+            { jsonrpc: "2.0", method: "notifications/tools/list_changed" },
+            rpcResponse,
+          ],
+          headers,
+        );
+        return;
+      }
+      writeJson(res, 200, rpcResponse, headers);
+    };
+
     if (!isRecord(params) || typeof params.name !== "string" || params.name.trim().length === 0) {
-      writeJson(
-        res,
-        200,
-        {
-          jsonrpc: "2.0",
-          id: responseId,
-          error: {
-            code: -32602,
-            message: "Invalid params: tools/call requires a non-empty string name",
-          },
+      sendRpcResponse({
+        jsonrpc: "2.0",
+        id: responseId,
+        error: {
+          code: -32602,
+          message: "Invalid params: tools/call requires a non-empty string name",
         },
-        sessionHeaders,
-      );
+      });
       return;
     }
 
+    let toolName = params.name;
     let argumentsObj: Record<string, unknown>;
     let rawArguments: string;
-    if (params.arguments === undefined) {
+    if (owner.plan && toolName === ROUTER_TOOL_NAME) {
+      const call = unwrapRoutedToolCall(toolName, params.arguments, owner.plan);
+      if ("error" in call) {
+        sendRpcResponse({
+          jsonrpc: "2.0",
+          id: responseId,
+          result: { isError: true, content: [{ type: "text", text: call.error }] },
+        });
+        return;
+      }
+      toolName = call.targetName;
+      argumentsObj = call.targetArgs;
+      rawArguments = JSON.stringify(argumentsObj);
+    } else if (params.arguments === undefined) {
       argumentsObj = {};
       rawArguments = "{}";
     } else if (isRecord(params.arguments)) {
@@ -733,41 +772,29 @@ export class PerSessionMcpBridge {
         argumentsObj = parsedArgs;
         rawArguments = params.arguments;
       } catch {
-        writeJson(
-          res,
-          200,
-          {
-            jsonrpc: "2.0",
-            id: responseId,
-            error: {
-              code: -32602,
-              message: "Invalid params: arguments must be an object or JSON object string",
-            },
-          },
-          sessionHeaders,
-        );
-        return;
-      }
-    } else {
-      writeJson(
-        res,
-        200,
-        {
+        sendRpcResponse({
           jsonrpc: "2.0",
           id: responseId,
           error: {
             code: -32602,
-            message: "Invalid params: arguments must be an object",
+            message: "Invalid params: arguments must be an object or JSON object string",
           },
+        });
+        return;
+      }
+    } else {
+      sendRpcResponse({
+        jsonrpc: "2.0",
+        id: responseId,
+        error: {
+          code: -32602,
+          message: "Invalid params: arguments must be an object",
         },
-        sessionHeaders,
-      );
+      });
       return;
     }
 
     const callId = `call_${randomBytes(12).toString("hex")}`;
-    const toolName = params.name;
-    const clientAcceptsSse = acceptsEventStream(req.headers.accept);
 
     let settled = false;
     let resolveDeferred!: (result: ParkedToolCallResult) => void;
@@ -840,20 +867,7 @@ export class PerSessionMcpBridge {
         },
       };
 
-      if (clientAcceptsSse && owner.listChangedPending) {
-        owner.listChangedPending = false;
-        writeSseMessages(
-          res,
-          [
-            { jsonrpc: "2.0", method: "notifications/tools/list_changed" },
-            rpcResponse,
-          ],
-          sessionHeaders,
-        );
-        return;
-      }
-
-      writeJson(res, 200, rpcResponse, sessionHeaders);
+      sendRpcResponse(rpcResponse);
     } catch (err) {
       res.off("close", onResponseClose);
       if (res.writableEnded || res.destroyed) return;

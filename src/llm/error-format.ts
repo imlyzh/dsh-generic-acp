@@ -1,9 +1,10 @@
-import { JsonRpcError } from "../acp/jsonrpc.js";
+import { JSONRPC_INVALID_PARAMS } from "../acp/jsonrpc.js";
 
 export type AcpErrorStage = "prompt" | "session";
 
 export interface FormattedAcpError {
-  readonly code: "ACP_RATE_LIMITED" | "ACP_PROMPT_ERROR" | "ACP_SESSION_ERROR";
+  readonly code: "QUOTA" | "TIMEOUT" | "TRANSPORT" | "ACP_PROMPT_ERROR" | "ACP_SESSION_ERROR";
+  readonly category: "quota" | "timeout" | "transport" | "other";
   readonly isRateLimit: boolean;
   readonly message: string;
   readonly retryAfterMs?: number;
@@ -22,9 +23,11 @@ const MAX_TRAVERSE_DEPTH = 6;
 
 const RATE_LIMIT_STRONG_RE =
   /\b(?:resource_exhausted|rate[\s_-]?limit(?:ed|ing)?|too[\s_-]?many[\s_-]?requests|insufficient[\s_-]?quota|quota[\s_-]?(?:exceeded|exhausted|limit|reached|depleted)|usage[\s_-]?(?:limit|cap)|rate[\s_-]?exceeded|throttl(?:ed|ing)|http\s*429|status(?:\s*code)?\s*[:=]?\s*429)\b/i;
+const CONTEXT_LENGTH_RE =
+  /\b(?:context(?:\s+length|\s+window)?|input\s+tokens?|max[_\s]?tokens|prompt\s+too\s+long|too\s+many\s+tokens|maximum\s+context)\b/i;
 const RATE_LIMIT_CREDIT_RE =
-  /(?:\b(?:credit|credits|balance|quota|allowance|capacity|limit|tokens?)\b[^\n.]{0,40}\b(?:exhausted|exceeded|depleted|insufficient|reached|out|zero|empty)\b|\b(?:exhausted|exceeded|depleted|insufficient|out\s+of)\b[^\n.]{0,40}\b(?:credit|credits|balance|quota|allowance|capacity|limit|tokens?)\b)/i;
-const STANDALONE_429_RE = /(?:^|[\s(\[,:])429(?:$|[\s)\],:])/;
+  /(?:\b(?:credit|credits|balance|quota|allowance|capacity|usage\s+limit|token\s+quota)\b[^\n.]{0,40}\b(?:exhausted|exceeded|depleted|insufficient|reached|out|zero|empty)\b|\b(?:exhausted|exceeded|depleted|insufficient|out\s+of)\b[^\n.]{0,40}\b(?:credit|credits|balance|quota|allowance|capacity|usage\s+limit|token\s+quota)\b)/i;
+const STATUS_429_RE = /(?:^|\b(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|code|error)\s*[:=]?\s*)429\b/i;
 
 const RETRY_AFTER_KEYS = new Set([
   "retryafter",
@@ -80,7 +83,7 @@ export function redactSensitiveErrorText(input: string): string {
     .replace(/\b(xox[baprs]-[A-Za-z0-9-]{12,})\b/g, "[REDACTED_TOKEN]")
     .replace(/\b(AKIA[0-9A-Z]{16})\b/g, "[REDACTED_KEY]")
     .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|secret|password|passwd|cookie|session[_-]?token)\b(\s*[:=]\s*)(["']?)([^\s"',;&}]{6,})\3/gi,
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|secret|password|passwd|cookie|session[_-]?token)\b(["']?\s*[:=]\s*)(["']?)([^\s"',;&}]{6,})\3/gi,
       "$1$2$3[REDACTED]$3",
     );
 }
@@ -155,7 +158,7 @@ function parseTimestampMs(value: unknown, nowMs: number): number | undefined {
 }
 
 interface ExtractedSignals {
-  isRateLimit: boolean;
+  codes: string[];
   retryAfterMs?: number;
   resetAtMs?: number;
   extraTexts: string[];
@@ -176,6 +179,12 @@ function inspectStructuredData(
   if (typeof value !== "object") return;
   if (seen.has(value)) return;
   seen.add(value);
+  // Error.message and Error.cause are normally non-enumerable.
+  if (value instanceof Error) {
+    out.extraTexts.push(value.message);
+    if (value.name === "TimeoutError") out.codes.push(value.name);
+    inspectStructuredData(value.cause, nowMs, out, depth + 1, seen);
+  }
 
   if (Array.isArray(value)) {
     for (const item of value) {
@@ -189,11 +198,7 @@ function inspectStructuredData(
 
     // Status / error code signals
     if (key === "status" || key === "statuscode" || key === "httpstatus" || key === "code" || key === "errorcode" || key === "reason") {
-      if (v === 429 || v === "429") {
-        out.isRateLimit = true;
-      } else if (typeof v === "string" && (RATE_LIMIT_STRONG_RE.test(v) || RATE_LIMIT_CREDIT_RE.test(v))) {
-        out.isRateLimit = true;
-      }
+      if (typeof v === "number" || typeof v === "string") out.codes.push(String(v));
     }
 
     // Retry-After in ms
@@ -231,7 +236,7 @@ function inspectStructuredData(
 
     if (typeof v === "object" && v !== null) {
       inspectStructuredData(v, nowMs, out, depth + 1, seen);
-    } else if (typeof v === "string" && (key === "message" || key === "detail" || key === "error" || key === "description")) {
+    } else if (typeof v === "string" && (key === "message" || key === "detail" || key === "error" || key === "description" || key === "cause")) {
       out.extraTexts.push(v);
     }
   }
@@ -329,63 +334,73 @@ function formatWaitDuration(ms: number): { zh: string; en: string } {
   return { zh, en };
 }
 
-/**
- * Parse and format an upstream ACP error.
- * - Recognizes vendor-neutral rate-limit / quota exhaustion signals (`ACP_RATE_LIMITED`).
- * - Extracts ONLY explicitly declared reset timestamps or retry delays; NEVER fabricates reset cycles.
- * - Redacts sensitive tokens/keys from raw error summaries.
- */
+const TIMEOUT = /\b(?:timed? out|etimedout|esockettimedout|deadline[ _]exceeded|timeouterror|request timeout|rpc timeout|prompt timeout|gateway timeout)\b|_TIMEOUT\b|超时/i;
+const TRANSPORT = /\b(?:epipe|econnreset|econnrefused|econnaborted|enetunreach|ehostunreach|eai_again|err_stream_destroyed|broken pipe|socket hang up|disconnected|bad gateway|service unavailable|temporarily unavailable|internal server error|upstream unreachable|fetch failed|transport error|transport closed|transport failed|unexpected eof|stream eof)\b|_LINK_CLOSED\b/i;
+const CLOSED = /\b(?:peer|stream|connection|socket|link|channel|stdin|stdout|transport) (?:is |was |has been )?(?:closed|lost|reset|terminated|refused)|\b(?:process|agent|child)\b[^\n]{0,160}\b(?:exit(?:ed)?|crash(?:ed)?|terminated|killed)\b/i;
+const HTTP_FAILURE = /(?:^|\b(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|code|error)\s*[:=]?\s*)5\d\d\b/i;
+const INVALID_SESSION = /\b(?:unknown[ _-]session|session[ _-](?:id[ _-])?not[ _-]found|session[ _-]expired|no[ _-]such[ _-]session|invalid[ _-]session|conversation[ _-]not[ _-]found|failed to (?:parse|load) session|no such file or directory|enoent|corrupt(?:ed)? session)\b|-32602\b/i;
+
+function extractError(err: unknown, nowMs: number) {
+  const signals: ExtractedSignals = { codes: [], extraTexts: [] };
+  inspectStructuredData(err, nowMs, signals);
+  const texts = [...new Set(signals.extraTexts.filter(Boolean))];
+  const combined = texts.join(" | ") || signals.codes.join(" | ") || String(err ?? "Unknown ACP error");
+  const evidence = [combined, ...signals.codes].join(" | ");
+  const invalidSession = signals.codes.includes(String(JSONRPC_INVALID_PARAMS)) || INVALID_SESSION.test(evidence);
+  if (invalidSession) {
+    return { signals, combined, invalidSession: true, code: undefined };
+  }
+  const values = [combined, ...texts, ...signals.codes];
+  const isContextLength = CONTEXT_LENGTH_RE.test(evidence) && !RATE_LIMIT_STRONG_RE.test(evidence) && !values.some(value => STATUS_429_RE.test(value));
+  if (!isContextLength && (signals.codes.includes("QUOTA") || RATE_LIMIT_STRONG_RE.test(evidence) ||
+      RATE_LIMIT_CREDIT_RE.test(evidence) || values.some(value => STATUS_429_RE.test(value)))) {
+    return { signals, combined, invalidSession, code: "QUOTA" as const };
+  }
+  if (TIMEOUT.test(evidence) || signals.codes.includes("408") || signals.codes.includes("TIMEOUT")) {
+    return { signals, combined, invalidSession, code: "TIMEOUT" as const };
+  }
+  const transport = signals.codes.includes("TRANSPORT") || TRANSPORT.test(evidence) || CLOSED.test(evidence) ||
+    values.some(value => HTTP_FAILURE.test(value) || /^(?:UNAVAILABLE|INTERNAL)(?:\s*[:：(]|$)/.test(value));
+  return { signals, combined, invalidSession, code: transport ? "TRANSPORT" as const : undefined };
+}
+
+export function classifyDshErrorCode(rawError: unknown, fallbackCode: string): string {
+  return extractError(rawError, 0).code ?? fallbackCode;
+}
+
+/** A rate limit invalidates the request, but the remote session can still exist. */
+export function isTransientAcpError(err: unknown): boolean {
+  const { code, invalidSession } = extractError(err, 0);
+  return !invalidSession && code !== undefined;
+}
+
+/** Preserve explicit retry hints and redact details before crossing the adapter boundary. */
 export function formatAcpError(err: unknown, options: FormatAcpErrorOptions = {}): FormattedAcpError {
-  const stage = options.stage ?? "prompt";
   const nowMs = options.nowMs ?? Date.now();
-  const rawMessage = err instanceof Error ? err.message : String(err ?? "Unknown ACP error");
-  const signals: ExtractedSignals = {
-    isRateLimit: false,
-    extraTexts: [],
-  };
-
-  if (err instanceof JsonRpcError) {
-    if (err.code === 429) signals.isRateLimit = true;
-    if (err.data !== undefined) {
-      inspectStructuredData(err.data, nowMs, signals);
-    }
-  } else if (isRecord(err)) {
-    inspectStructuredData(err, nowMs, signals);
-  }
-
-  const combinedTexts = [rawMessage, ...signals.extraTexts].filter(Boolean);
-  const combined = combinedTexts.join(" | ");
-  if (
-    !signals.isRateLimit &&
-    (RATE_LIMIT_STRONG_RE.test(combined) ||
-      RATE_LIMIT_CREDIT_RE.test(combined) ||
-      (STANDALONE_429_RE.test(combined) && /limit|quota|request|rate|http|status|too many|exhaust/i.test(combined)))
-  ) {
-    signals.isRateLimit = true;
-  }
-
-  const summary = compactSummary(combined || rawMessage);
-
-  if (!signals.isRateLimit) {
-    return {
-      code: stage === "session" ? "ACP_SESSION_ERROR" : "ACP_PROMPT_ERROR",
-      isRateLimit: false,
-      message: summary,
-      rawSummary: summary,
-    };
-  }
-
-  for (const text of combinedTexts) {
-    inspectTextForTiming(text, nowMs, signals);
-  }
-
-  // Reconcile explicit resetAtMs vs retryAfterMs without fabricating unknown timing.
+  const { signals, combined, code } = extractError(err, nowMs);
+  const summary = compactSummary(combined);
+  for (const text of signals.extraTexts) inspectTextForTiming(text, nowMs, signals);
+  // Discard unusable delays before creating a Date from untrusted provider data.
   let resetAtMs = signals.resetAtMs;
   let retryAfterMs = signals.retryAfterMs;
+  if (retryAfterMs !== undefined && !Number.isFinite(new Date(nowMs + retryAfterMs).getTime())) {
+    retryAfterMs = undefined;
+  }
   if (resetAtMs !== undefined && retryAfterMs === undefined && resetAtMs > nowMs) {
     retryAfterMs = resetAtMs - nowMs;
   } else if (retryAfterMs !== undefined && resetAtMs === undefined && retryAfterMs > 0) {
     resetAtMs = nowMs + retryAfterMs;
+  }
+
+  if (code !== "QUOTA") {
+    return {
+      code: code ?? (options.stage === "session" ? "ACP_SESSION_ERROR" : "ACP_PROMPT_ERROR"),
+      category: code === "TIMEOUT" ? "timeout" : code === "TRANSPORT" ? "transport" : "other",
+      isRateLimit: false,
+      ...(code && retryAfterMs && retryAfterMs > 0 ? { retryAfterMs } : {}),
+      message: summary,
+      rawSummary: summary,
+    };
   }
 
   const hasExplicitTiming = resetAtMs !== undefined || (retryAfterMs !== undefined && retryAfterMs > 0);
@@ -406,7 +421,8 @@ export function formatAcpError(err: unknown, options: FormatAcpErrorOptions = {}
   const friendlyMessage = `上游 ACP 服务触发限流或配额已耗尽（Rate limit / quota exhausted）。${timingLine}（原始摘要：${summary}）`;
 
   return {
-    code: "ACP_RATE_LIMITED",
+    code: "QUOTA",
+    category: "quota",
     isRateLimit: true,
     message: friendlyMessage,
     ...(retryAfterMs !== undefined && retryAfterMs > 0 ? { retryAfterMs } : {}),

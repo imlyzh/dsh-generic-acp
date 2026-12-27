@@ -1,4 +1,8 @@
 import { readFileSync, statSync } from "node:fs";
+import {
+  MEDIA_PATH_FIELDS, NATIVE_IMAGE_GEN_TOOL, NATIVE_MEDIA_READ_TOOLS,
+  AGY_APP_DATA_DIR_NAME, OFFLOADED_MEDIA_TAIL_RE, SAFE_GENERATED_IMAGE_FILENAME_RE, readAgyDirOverrides,
+} from "./media-path-guard.js";
 import { ensureSecureDir, quoteCommandArg, writeFileAtomic } from "../config/fs-utils.js";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -7,7 +11,7 @@ import type { NormalizedAcpServerConfig } from "../config/schema.js";
 export const MANAGED_AGY_AGENT_NAME = "dsh-bridge";
 export const MANAGED_AGY_HOOK_TIMEOUT_SEC = 15;
 export const MANAGED_AGY_CLI_DIR_PREFIX = "dsh-generic-acp";
-export const AGY_APP_DATA_DIR_NAME = "antigravity-cli";
+export { AGY_APP_DATA_DIR_NAME };
 export const AGY_STRIPPED_SETTINGS_KEYS = ["permissions", "toolPermission"] as const;
 const MAX_AGY_SOURCE_SETTINGS_BYTES = 1_048_576;
 
@@ -102,41 +106,6 @@ function isSafePathSegment(segment: string): boolean {
   return Boolean(segment) && segment !== "." && !segment.includes("..") && !/[/\\\0]/.test(segment);
 }
 
-function readAgyDirOverrides(args: readonly string[]): {
-  geminiDir?: string;
-  appDataDir?: string;
-  cliDirName?: string;
-} {
-  const out: { geminiDir?: string; appDataDir?: string; cliDirName?: string } = {};
-  const defs: Array<{ key: keyof typeof out; names: readonly string[] }> = [
-    { key: "geminiDir", names: ["--gemini-dir", "--gemini_dir"] },
-    { key: "appDataDir", names: ["--app-data-dir", "--app_data_dir"] },
-    { key: "cliDirName", names: ["--cli_dir_name", "--cli-dir-name"] },
-  ];
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === undefined) continue;
-    if (arg === "--") break;
-    let consumedNext = false;
-    for (const def of defs) {
-      for (const name of def.names) {
-        if (arg === name) {
-          const next = args[i + 1]?.trim();
-          if (next && !next.startsWith("-")) {
-            out[def.key] = next;
-            consumedNext = true;
-          }
-        } else if (arg.startsWith(`${name}=`)) {
-          const val = arg.slice(name.length + 1).trim();
-          if (val) out[def.key] = val;
-        }
-      }
-    }
-    if (consumedNext) i += 1;
-  }
-  return out;
-}
-
 /** Build sanitized isolated CLI settings JSON text (fail-closed to `{}` on unreadable/invalid source). */
 export function buildIsolatedAgySettingsText(sourceText?: string): string {
   if (sourceText === undefined) return "{}\n";
@@ -181,7 +150,7 @@ function buildAgyAgentMarkdown(allowedNativeTools: readonly string[]): string {
   return [
     "---",
     `name: ${MANAGED_AGY_AGENT_NAME}`,
-    "description: Minimal DeepSeek Harness bridge agent with default prompts excluded and native tools gated",
+    "description: Minimal bridge agent with default prompts excluded and native tools gated",
     "mainAgent: true",
     "subagent: false",
     "excludeDefaultComponents: true",
@@ -195,13 +164,60 @@ function buildAgyAgentMarkdown(allowedNativeTools: readonly string[]): string {
   ].join("\n");
 }
 
-function buildAgyPreToolDenyScript(): string {
+function buildAgyPreToolDenyScript(enabled: boolean): string {
+  // Only route candidates to ACP. The host verifies session state and real paths.
   return [
     "#!/usr/bin/env node",
-    "process.stdout.write(JSON.stringify({",
-    "  decision: \"deny\",",
-    "  reason: \"Native CLI tool is disabled inside DeepSeek Harness. Use the DSH MCP bridge tools instead.\",",
-    "}) + \"\\n\");",
+    `const enabled = ${enabled};`,
+    `const fields = ${JSON.stringify(MEDIA_PATH_FIELDS)};`,
+    `const reads = ${JSON.stringify([...NATIVE_MEDIA_READ_TOOLS])};`,
+    `const generate = ${JSON.stringify(NATIVE_IMAGE_GEN_TOOL)};`,
+    `const media = ${OFFLOADED_MEDIA_TAIL_RE};`,
+    `const image = ${SAFE_GENERATED_IMAGE_FILENAME_RE};`,
+    "function candidate(payload) {",
+    "  const name = payload.tool_name ?? payload.toolCall?.name;",
+    "  if (name === generate) return enabled;",
+    "  if (!reads.includes(name)) return false;",
+    "  const args = payload.tool_input ?? payload.toolCall?.args ?? payload.args ?? payload.rawInput;",
+    "  if (!args || typeof args !== \"object\" || Array.isArray(args)) return false;",
+    "  const paths = fields.filter(key => Object.hasOwn(args, key)).map(key => args[key]);",
+    "  if (paths.length !== 1 || typeof paths[0] !== \"string\") return false;",
+    "  let path = paths[0];",
+    "  if (/^file:/i.test(path)) {",
+    "    if (!/^file:\\/\\/(?:localhost)?\\//i.test(path) || /[?#]|%2f|%5c/i.test(path)) return false;",
+    "    path = decodeURIComponent(path.replace(/^file:\\/\\/(?:localhost)?/i, \"\"));",
+    "  }",
+    "  path = path.replaceAll(\"\\\\\", \"/\").replace(/^\\/?[a-z]:\\//i, \"/\");",
+    "  if (/[\\x00-\\x1f\\x7f-\\x9f:]|^\\/\\/|[. ](?:\\/|$)/.test(path)) return false;",
+    "  const convId = typeof payload.conversationId === \"string\" ? payload.conversationId.trim() : \"\";",
+    "  const mediaHit = media.exec(path);",
+    "  if (mediaHit) return !convId || mediaHit[1] === convId;",
+    "  const tail = /(?:^|\\/)brain\\/([^/]+)\\/([^/]+)$/i.exec(path);",
+    "  return enabled && !!tail && (!convId || tail[1] === convId) && image.test(tail[2]) && !tail[2].includes(\"..\");",
+    "}",
+    "",
+    "let done = false;",
+    "function finish(ask = false) {",
+    "  if (done) return;",
+    "  done = true;",
+    "  clearTimeout(timer);",
+    "  const out = ask",
+    "    ? { decision: \"force_ask\" }",
+    "    : { decision: \"deny\", reason: \"Native CLI tool is disabled inside DeepSeek Harness. Use the DSH MCP bridge tools instead.\" };",
+    "  process.stdout.write(JSON.stringify(out) + \"\\n\");",
+    "  process.stdin.destroy();",
+    "}",
+    "const timer = setTimeout(finish, 1500);",
+    "let raw = \"\";",
+    "process.stdin.setEncoding(\"utf8\");",
+    "process.stdin.on(\"error\", () => finish());",
+    "process.stdin.on(\"data\", chunk => {",
+    "  raw += chunk;",
+    "  if (raw.length > 4194304) finish();",
+    "});",
+    "process.stdin.on(\"end\", () => {",
+    "  try { const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw; finish(candidate(JSON.parse(text))); } catch { finish(); }",
+    "});",
   ].join("\n") + "\n";
 }
 
@@ -213,6 +229,7 @@ export function prepareCustomizationProfile(
   server: NormalizedAcpServerConfig,
   options: {
     profilesBaseDir?: string;
+    enableNativeImageGeneration?: boolean;
     homeDir?: string;
     nodeExecutable?: string;
     isElectron?: boolean;
@@ -245,10 +262,17 @@ export function prepareCustomizationProfile(
     ensureSecureDir(agentDir, 0o700);
 
     const allowedLower = new Set(server.allowedNativeTools.map((t) => t.toLowerCase()));
-    const deniedResiduals = AGY_RESIDUAL_DENY_TOOLS.filter((t) => !allowedLower.has(t));
+    const enabled = (options.enableNativeImageGeneration ??
+      (server as { enableNativeImageGeneration?: boolean }).enableNativeImageGeneration) === true;
+    const nativeTools = [...server.allowedNativeTools];
+    const deniedResiduals: string[] = AGY_RESIDUAL_DENY_TOOLS.filter((t) => !allowedLower.has(t));
+    if (enabled) {
+      nativeTools.push(NATIVE_IMAGE_GEN_TOOL);
+      deniedResiduals.push(NATIVE_IMAGE_GEN_TOOL);
+    }
 
     const hookScriptPath = join(dotAgentsDir, "pre-tool-deny.mjs");
-    writeIfChanged(hookScriptPath, buildAgyPreToolDenyScript(), 0o700);
+    writeIfChanged(hookScriptPath, buildAgyPreToolDenyScript(enabled), 0o700);
 
     const platform = options.platform ?? process.platform;
     const nodeExec = options.nodeExecutable ?? process.execPath;
@@ -281,7 +305,7 @@ export function prepareCustomizationProfile(
       },
     };
     writeIfChanged(join(dotAgentsDir, "hooks.json"), JSON.stringify(hooksDoc, null, 2) + "\n", 0o600);
-    writeIfChanged(join(agentDir, "agent.md"), buildAgyAgentMarkdown(server.allowedNativeTools), 0o600);
+    writeIfChanged(join(agentDir, "agent.md"), buildAgyAgentMarkdown(nativeTools), 0o600);
 
     const extraArgs: string[] = [];
     if (!hasCliFlag(server.args, ["--include-default-customizations", "--include_default_customizations"])) {

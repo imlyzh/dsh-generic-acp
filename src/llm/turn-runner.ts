@@ -1,7 +1,13 @@
 import type { AcpProcessClient, AcpPromptResult } from "../acp/client.js";
+import {
+  matchNativeImageGeneration,
+  matchOffloadedMediaRead,
+  NATIVE_IMAGE_GEN_TOOL,
+} from "../acp/media-path-guard.js";
 import type { BridgeOwnerHandle, ParkedToolCall } from "../bridge/mcp-server.js";
 import type { AcpPromptBlock, FinishReason, McpToolContentBlock, StreamChunk, TokenUsage } from "../dsh-contracts.js";
 import { formatAcpError } from "./error-format.js";
+import { detectUpstreamErrorNotice } from "./upstream-errors.js";
 import { TurnUsageTracker } from "./usage-accounting.js";
 
 interface AsyncQueueItem {
@@ -31,6 +37,12 @@ export interface PromptTurnOptions {
   readonly allowedNativeTools?: readonly string[];
   readonly nativeRefusalLimit?: number;
   readonly initialContextTokens?: number;
+  readonly enableOffloadedMediaRead?: boolean;
+  readonly enableNativeImageGeneration?: boolean;
+  readonly allowedBrainRoots?: readonly string[];
+  readonly cwd?: string;
+  readonly initialHasReturnedToolImage?: boolean;
+  readonly initialHasGeneratedImage?: boolean;
 }
 
 function extractToolIdentifiers(toolCall?: Record<string, unknown>): string[] {
@@ -60,38 +72,73 @@ function extractToolIdentifiers(toolCall?: Record<string, unknown>): string[] {
   return out;
 }
 
+const MCP_PROXY_TOOL_NAMES = new Set(["call_mcp_tool", "use_mcp_tool", "mcp_call_tool"]);
+
+function matchesBridgeServerName(candidate: unknown, serverName: string, normalized: string, hyphenNorm: string): boolean {
+  if (typeof candidate !== "string") return false;
+  const trimmed = candidate.trim();
+  return trimmed === serverName || trimmed === normalized || trimmed === hyphenNorm;
+}
+
+function hasExplicitBridgePrefix(text: string, serverName: string, normalized: string, hyphenNorm: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const cleaned = trimmed.replace(/^Run\s+/i, "");
+  return (
+    cleaned.startsWith(`mcp_${serverName}_`) ||
+    cleaned.startsWith(`mcp_${normalized}_`) ||
+    cleaned.startsWith(`mcp_${hyphenNorm}_`) ||
+    cleaned.startsWith(`mcp__${serverName}__`) ||
+    cleaned.startsWith(`mcp__${normalized}__`) ||
+    cleaned.startsWith(`mcp__${hyphenNorm}__`) ||
+    cleaned.startsWith(`${serverName}:`) ||
+    cleaned.startsWith(`${normalized}:`) ||
+    cleaned.startsWith(`${hyphenNorm}:`)
+  );
+}
+
 function isBridgeToolRequest(
   toolCall: Record<string, unknown> | undefined,
-  identifiers: readonly string[],
+  _identifiers: readonly string[],
   serverName: string,
 ): boolean {
-  if (!serverName) return false;
+  if (!serverName || !toolCall) return false;
   const normalized = serverName.replace(/[^a-zA-Z0-9_]/g, "_");
-  for (const container of [toolCall?.rawInput, toolCall?.args]) {
+  const hyphenNorm = serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const rawName = [toolCall.name, toolCall.toolName, toolCall.mcpToolName].find(
+    (v): v is string => typeof v === "string" && v.trim().length > 0,
+  );
+  const trimmedName = rawName?.trim();
+  const lowerName = trimmedName?.toLowerCase();
+
+  // 1. Direct prefixed MCP tool name (e.g. mcp_dsh-tools-xxxx_run_code).
+  if (trimmedName && hasExplicitBridgePrefix(trimmedName, serverName, normalized, hyphenNorm)) {
+    return true;
+  }
+
+  // 2. Explicit MCP proxy call (e.g. agy `call_mcp_tool`) OR unnamed codex-acp MCP call
+  // (where toolCall omits `name` and sets `_meta.is_mcp_tool_call` / `title: "<server>: <tool>"`).
+  // Never allow arbitrary native tools (e.g. generate_image / read_file) to spoof serverName via rawInput/title!
+  const isProxyOrUnnamed = !lowerName || MCP_PROXY_TOOL_NAMES.has(lowerName);
+  if (!isProxyOrUnnamed) return false;
+
+  for (const container of [toolCall.rawInput, toolCall.args]) {
     if (container && typeof container === "object" && !Array.isArray(container)) {
       const r = container as Record<string, unknown>;
-      const server = r.server ?? r.serverName ?? r.ServerName;
-      if (typeof server === "string" && (server.trim() === serverName || server.trim() === normalized)) {
+      if (matchesBridgeServerName(r.server ?? r.serverName ?? r.ServerName, serverName, normalized, hyphenNorm)) {
         return true;
       }
     }
   }
-  const meta = toolCall?._meta;
+  const meta = toolCall._meta;
   if (meta && typeof meta === "object" && !Array.isArray(meta)) {
     const m = meta as Record<string, unknown>;
-    const server = m.server ?? m.mcpServer ?? m.ServerName;
-    if (typeof server === "string" && (server.trim() === serverName || server.trim() === normalized)) {
+    if (matchesBridgeServerName(m.server ?? m.mcpServer ?? m.ServerName, serverName, normalized, hyphenNorm)) {
       return true;
     }
   }
-  for (const id of identifiers) {
-    if (
-      id.includes(serverName) ||
-      id.includes(`mcp_${normalized}_`) ||
-      id.includes(`mcp__${normalized}__`)
-    ) {
-      return true;
-    }
+  if (!lowerName && typeof toolCall.title === "string") {
+    return hasExplicitBridgePrefix(toolCall.title, serverName, normalized, hyphenNorm);
   }
   return false;
 }
@@ -143,6 +190,14 @@ export class AcpPromptTurn {
   readonly #refusedNativeNames: string[] = [];
   readonly #knownToolCalls = new Map<string, Record<string, unknown>>();
   readonly #usageTracker: TurnUsageTracker;
+  readonly #enableOffloadedMediaRead: boolean;
+  readonly #enableNativeImageGeneration: boolean;
+  readonly #allowedBrainRoots: readonly string[];
+  readonly #cwd?: string;
+  #hasReturnedToolImage = false;
+  #hasGeneratedImage = false;
+  #hadAnyToolCall = false;
+  #turnAssistantText = "";
 
   #queue: AsyncQueueItem[] = [];
   #waiters: Array<() => void> = [];
@@ -171,6 +226,20 @@ export class AcpPromptTurn {
     );
     this.#nativeRefusalLimit = options.nativeRefusalLimit ?? 3;
     this.#usageTracker = new TurnUsageTracker(options.initialContextTokens ?? 0);
+    this.#enableOffloadedMediaRead = Boolean(options.enableOffloadedMediaRead);
+    this.#enableNativeImageGeneration = Boolean(options.enableNativeImageGeneration);
+    this.#allowedBrainRoots = options.allowedBrainRoots ?? [];
+    this.#cwd = options.cwd;
+    this.#hasReturnedToolImage = Boolean(options.initialHasReturnedToolImage);
+    this.#hasGeneratedImage = Boolean(options.initialHasGeneratedImage);
+  }
+
+  get hasReturnedToolImage(): boolean {
+    return this.#hasReturnedToolImage;
+  }
+
+  get hasGeneratedImage(): boolean {
+    return this.#hasGeneratedImage;
   }
 
   get nativeRefusalCount(): number {
@@ -290,7 +359,9 @@ export class AcpPromptTurn {
     } else if (kind === "agent_thought_chunk") {
       this.#appendDelta("reasoning", extractChunkText(update));
     } else if (kind === "agent_message_chunk") {
-      this.#appendDelta("text", extractChunkText(update));
+      const delta = extractChunkText(update);
+      if (delta) this.#turnAssistantText += delta;
+      this.#appendDelta("text", delta);
     } else if (kind === "tool_call" || kind === "tool_call_update") {
       // Cache tool-call metadata by toolCallId so subsequent minimal `session/request_permission`
       // payloads (which omit title/rawInput and only send `{ toolCallId, kind, status }`) can be
@@ -309,6 +380,7 @@ export class AcpPromptTurn {
       call.reject(new Error("ACP prompt turn already terminated"));
       return;
     }
+    this.#hadAnyToolCall = true;
     this.#stepParked.push(call);
     // Brief coalesce window so parallel MCP tool calls emitted together batch into one DSH step.
     this.#clearParkTimer();
@@ -351,14 +423,64 @@ export class AcpPromptTurn {
         req.toolCall,
       );
       const identifiers = extractToolIdentifiers(effectiveToolCall);
-      if (
-        isBridgeToolRequest(effectiveToolCall, identifiers, this.bridgeOwner.serverName) ||
-        isAllowedNativeTool(identifiers, this.#allowedNativeLower)
-      ) {
+      const allowPermission = () => {
         const allowOpt =
           req.options.find((o) => o.kind === "allow_once") ??
           req.options.find((o) => o.kind === "allow_always");
-        if (allowOpt) return { outcome: { outcome: "selected", optionId: allowOpt.optionId } };
+        return allowOpt ? { outcome: { outcome: "selected" as const, optionId: allowOpt.optionId } } : undefined;
+      };
+
+      if (isBridgeToolRequest(effectiveToolCall, identifiers, this.bridgeOwner.serverName)) {
+        const granted = allowPermission();
+        if (granted) return granted;
+      }
+
+      if (this.#enableNativeImageGeneration) {
+        const imgGen = matchNativeImageGeneration(effectiveToolCall, {
+          enabled: true,
+          sessionId: this.sessionId,
+          cwd: this.#cwd,
+          allowedBrainRoots: this.#allowedBrainRoots,
+        });
+        if (imgGen) {
+          const granted = allowPermission();
+          if (granted) {
+            this.#hasGeneratedImage = true;
+            this.#hadAnyToolCall = true;
+            return granted;
+          }
+        }
+      }
+
+      if (
+        (this.#enableOffloadedMediaRead && this.#hasReturnedToolImage) ||
+        (this.#enableNativeImageGeneration && this.#hasGeneratedImage)
+      ) {
+        const mediaReadPath = matchOffloadedMediaRead(effectiveToolCall, {
+          sessionId: this.sessionId,
+          allowedBrainRoots: this.#allowedBrainRoots,
+          allowOffloadedMedia: this.#enableOffloadedMediaRead && this.#hasReturnedToolImage,
+          allowGeneratedImage: this.#enableNativeImageGeneration && this.#hasGeneratedImage,
+        });
+        if (mediaReadPath) {
+          const granted = allowPermission();
+          if (granted) {
+            this.#hadAnyToolCall = true;
+            return granted;
+          }
+        }
+      }
+
+      // Never allow manual allowedNativeTools to bypass guarded generate_image validation.
+      const isGuardedImageGenAttempt =
+        this.#enableNativeImageGeneration &&
+        isAllowedNativeTool(identifiers, new Set([NATIVE_IMAGE_GEN_TOOL]));
+      if (!isGuardedImageGenAttempt && isAllowedNativeTool(identifiers, this.#allowedNativeLower)) {
+        const granted = allowPermission();
+        if (granted) {
+          this.#hadAnyToolCall = true;
+          return granted;
+        }
       }
 
       const fallbackKind =
@@ -413,6 +535,23 @@ export class AcpPromptTurn {
         } else if (stop === "max_tokens" || stop === "max_turn_requests") {
           this.#finishTurn({ kind: "max-tokens" }, usage);
         } else {
+          if (!this.#hadAnyToolCall && this.#turnAssistantText.trim()) {
+            const notice = detectUpstreamErrorNotice(this.#turnAssistantText);
+            if (notice) {
+              this.#finishTurn(
+                {
+                  kind: "error",
+                  failure: {
+                    code: notice.code,
+                    message: notice.message,
+                    ...(notice.retryAfterMs !== undefined ? { providerRetryAfterMs: notice.retryAfterMs } : {}),
+                  },
+                },
+                usage,
+              );
+              return;
+            }
+          }
           this.#finishTurn({ kind: "stop" }, usage);
         }
       },
@@ -445,6 +584,9 @@ export class AcpPromptTurn {
     this.#stepSealed = false;
 
     for (const res of resolutions) {
+      if (Array.isArray(res.content) && res.content.some((block) => block.type === "image")) {
+        this.#hasReturnedToolImage = true;
+      }
       this.bridgeOwner.resolveParkedCall(res.callId, {
         content: res.content,
         isError: res.isError,

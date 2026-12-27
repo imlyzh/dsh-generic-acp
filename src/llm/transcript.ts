@@ -179,6 +179,9 @@ export function buildToolSignaturesBlock(tools?: readonly ToolSchema[]): string 
 export interface ToolPolicyOptions {
   readonly allowedNativeTools?: readonly string[];
   readonly policyPrompt?: string;
+  readonly allowOffloadedMediaRead?: boolean;
+  readonly enableNativeImageGeneration?: boolean;
+  readonly routedToolNames?: readonly string[];
 }
 
 export function buildToolPolicyBlock(
@@ -211,6 +214,22 @@ export function buildToolPolicyBlock(
       );
     }
     lines.push("If a tool call returns an error or denial, treat it as authoritative and do not bypass it.");
+    const routed = (policyOptions.routedToolNames ?? []).filter(Boolean);
+    if (routed.length > 0) {
+      lines.push(
+        `Some overflow or long-named DSH tools (${routed.join(", ")}) are routed through \`dsh_call_tool({ name, arguments })\`; call directly exposed tools directly, and invoke routed tools via \`dsh_call_tool\` using the exact parameter contract in <dsh-tool-signatures>.`,
+      );
+    }
+    if (policyOptions.allowOffloadedMediaRead) {
+      lines.push(
+        "Only read-only native exception: when a DSH MCP tool returns an image that the host offloads to `file://.../.system_generated/steps/.../media_*`, you may invoke native `read_file` on that exact offloaded path to inspect the pixels.",
+      );
+    }
+  }
+  if (policyOptions.enableNativeImageGeneration) {
+    lines.push(
+      "Native `generate_image` is enabled for image generation/editing: pass `Prompt`, a safe short `ImageName` (no path separators), optional `AspectRatio` (1:1|2:3|3:2|3:4|4:3|9:16|16:9), and optional `ImagePaths` (up to 3 real image paths inside the current workspace or session media directory).",
+    );
   }
   if (extraPolicy) {
     lines.push(extraPolicy);
@@ -239,6 +258,9 @@ export interface BuildFullPromptOptions {
   includeToolSignatures?: boolean;
   policyPrompt?: string;
   allowedNativeTools?: readonly string[];
+  allowOffloadedMediaRead?: boolean;
+  enableNativeImageGeneration?: boolean;
+  routedToolNames?: readonly string[];
 }
 
 export function buildFullPrompt(options: BuildFullPromptOptions): Array<{ type: "text"; text: string }> {
@@ -246,11 +268,20 @@ export function buildFullPrompt(options: BuildFullPromptOptions): Array<{ type: 
     buildToolPolicyBlock(options.mcpServerName, options.tools, {
       allowedNativeTools: options.allowedNativeTools,
       policyPrompt: options.policyPrompt,
+      allowOffloadedMediaRead: options.allowOffloadedMediaRead,
+      enableNativeImageGeneration: options.enableNativeImageGeneration,
+      routedToolNames: options.routedToolNames,
     }),
   ];
-  if (options.includeToolSignatures !== false && options.tools && options.tools.length > 0) {
-    const sigBlock = buildToolSignaturesBlock(options.tools);
-    if (sigBlock) sections.push(sigBlock);
+  if (options.tools && options.tools.length > 0) {
+    const routedSet = new Set(options.routedToolNames ?? []);
+    const sigTools = options.includeToolSignatures !== false
+      ? options.tools
+      : options.tools.filter((t) => routedSet.has(t.name));
+    if (sigTools.length > 0) {
+      const sigBlock = buildToolSignaturesBlock(sigTools);
+      if (sigBlock) sections.push(sigBlock);
+    }
   }
   if (options.system?.trim()) {
     sections.push(`<dsh-system>\n${options.system.trim()}\n</dsh-system>`);
@@ -301,11 +332,20 @@ export async function buildFullPromptBlocksAsync(
     buildToolPolicyBlock(options.mcpServerName, options.tools, {
       allowedNativeTools: options.allowedNativeTools,
       policyPrompt: options.policyPrompt,
+      allowOffloadedMediaRead: options.allowOffloadedMediaRead,
+      enableNativeImageGeneration: options.enableNativeImageGeneration,
+      routedToolNames: options.routedToolNames,
     }),
   ];
-  if (options.includeToolSignatures !== false && options.tools && options.tools.length > 0) {
-    const sigBlock = buildToolSignaturesBlock(options.tools);
-    if (sigBlock) headerSections.push(sigBlock);
+  if (options.tools && options.tools.length > 0) {
+    const routedSet = new Set(options.routedToolNames ?? []);
+    const sigTools = options.includeToolSignatures !== false
+      ? options.tools
+      : options.tools.filter((t) => routedSet.has(t.name));
+    if (sigTools.length > 0) {
+      const sigBlock = buildToolSignaturesBlock(sigTools);
+      if (sigBlock) headerSections.push(sigBlock);
+    }
   }
   if (options.system?.trim()) {
     headerSections.push(`<dsh-system>\n${options.system.trim()}\n</dsh-system>`);
